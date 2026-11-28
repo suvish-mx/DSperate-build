@@ -183,7 +183,10 @@ std::string Session::boot(const SessionConfig& cfg) {
       LOGI("gpu3d: on (%s, %ux)", nds.gpu3d.renderer().gpu_api(), got);
       // Above 1x the 3D reaches the screen through the 3D split (core/gpu/split3d.h):
       // engine A composes without it and the presenter merges the raster's image.
-      merge3d_ = got > 1;
+      // At 1x too where the raster asks (Raster3D::merge_at_1x: Imagination, whose
+      // CPU composite of the 1x record jumps back a frame now and then).
+      merge3d_ = got > 1 || nds.gpu3d.renderer().gpu_merge_at_1x();
+      if (merge3d_ && got == 1) LOGI("gpu3d: merging the 3D in the present at 1x (%s)", nds.gpu3d.renderer().gpu_api());
       nds.gpu.set_split3d_present(merge3d_);
     }
   }

@@ -621,8 +621,10 @@ std::unique_ptr<Lean> Lean::create(std::shared_ptr<Device> devp, bool msaa, std:
     VkImageViewCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vi.image = d.pre.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM; vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (a.vkCreateImageView(vk->dev, &vi, nullptr, &d.pren) != VK_SUCCESS) return fail("crack fill image view");
   }
-  // The AHardwareBuffer hand-off (Impl::zero_copy): DS_LEAN_ZEROCOPY=0 turns it off.
-  if (d.down && dev.limits().ahb_import && !(std::getenv("DS_LEAN_ZEROCOPY") && std::atoi(std::getenv("DS_LEAN_ZEROCOPY")) == 0)) d.make_ahb(W, H);
+  // The AHardwareBuffer hand-off (Impl::zero_copy): DS_LEAN_ZEROCOPY=0 turns it off. Above 1x, and at 1x
+  // where the present merges the 3D there too (merge_at_1x: Imagination), the CPU composite of the 1x record
+  // showing wrong on those GPUs.
+  if ((d.down || dev.limits().vendor_id == 0x1010u) && dev.limits().ahb_import && !(std::getenv("DS_LEAN_ZEROCOPY") && std::atoi(std::getenv("DS_LEAN_ZEROCOPY")) == 0)) d.make_ahb(W, H);
   if (d.down) {
     // The 1x record's pass: rec1 its one attachment, the frame's record image sampled.
     if (!d.res8[0]) return fail("a scale above 1 needs the record as an image (not the direct output)");
@@ -1498,27 +1500,27 @@ bool Lean::submit(u32 npoly, u32 nvert, u32 ntexels, const GpuFrame& fin) {
   // The record to the CPU-readable buffer.
   VkBufferImageCopy rg{}; rg.bufferRowLength = W; rg.bufferImageHeight = H; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageExtent = {W, H, 1};
   const VkImage rec_img = d.res[slot].img;
+  if (d.zero_copy) {
+    // The record into this slot's AHardwareBuffer, word for word (R32UI and RGBA8 are size-compatible).
+    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    // The buffer belongs to the presenter's API between frames: taken back for the copy, handed over after it.
+    // Without the hand-over the Mali-G52 on a MediaTek TV (32-bit Android) kept the image in its own layout and
+    // OpenGL ES sampled zeros: a black 3D layer above 1x. (Its contents are not kept: the old layout is UNDEFINED.)
+    const u32 other = d.vk->foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
+    VkImageMemoryBarrier to_dst{}; to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; to_dst.image = d.ahb_img[slot]; to_dst.subresourceRange = all;
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_dst.srcQueueFamilyIndex = to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    a.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+    VkImageCopy ic{}; ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; ic.dstSubresource = ic.srcSubresource; ic.extent = {W, H, 1};
+    a.vkCmdCopyImage(cb, d.res[slot].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.ahb_img[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    VkImageMemoryBarrier after{}; after.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; after.image = d.ahb_img[slot]; after.subresourceRange = all;
+    after.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; after.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; after.dstAccessMask = 0;
+    after.srcQueueFamilyIndex = d.vk->qfam; after.dstQueueFamilyIndex = other;
+    a.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &after);
+  }
   if (d.down) {
     if (d.fine[slot]) a.vkCmdCopyImageToBuffer(cb, d.res[slot].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk_buf(d.fine[slot]), 1, &rg);
-    if (d.zero_copy) {
-      // The record into this slot's AHardwareBuffer, word for word (R32UI and RGBA8 are size-compatible).
-      const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-      // The buffer belongs to the presenter's API between frames: taken back for the copy, handed over after it.
-      // Without the hand-over the Mali-G52 on a MediaTek TV (32-bit Android) kept the image in its own layout and
-      // OpenGL ES sampled zeros: a black 3D layer above 1x. (Its contents are not kept: the old layout is UNDEFINED.)
-      const u32 other = d.vk->foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
-      VkImageMemoryBarrier to_dst{}; to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; to_dst.image = d.ahb_img[slot]; to_dst.subresourceRange = all;
-      to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      to_dst.srcQueueFamilyIndex = to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-      a.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
-      VkImageCopy ic{}; ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; ic.dstSubresource = ic.srcSubresource; ic.extent = {W, H, 1};
-      a.vkCmdCopyImage(cb, d.res[slot].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.ahb_img[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-      VkImageMemoryBarrier after{}; after.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; after.image = d.ahb_img[slot]; after.subresourceRange = all;
-      after.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; after.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-      after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; after.dstAccessMask = 0;
-      after.srcQueueFamilyIndex = d.vk->qfam; after.dstQueueFamilyIndex = other;
-      a.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &after);
-    }
     // The 1x record: the image to its lasting layout first, then the texel under each DS pixel's centre into rec1 (lean_down.frag).
     VkImageMemoryBarrier ib{}; ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; ib.image = d.res[slot].img; ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
