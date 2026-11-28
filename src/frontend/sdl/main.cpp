@@ -48,6 +48,7 @@
 #include "motion.h"
 #include "frontend/camera_image.h"
 #include "loader_cart.h"
+#include "save_file.h"
 #include "frontend/i18n/i18n.h"
 
 using ds::i18n::tr;
@@ -61,6 +62,7 @@ using ds::i18n::trf;
 #include <dirent.h>
 #include <algorithm>
 #include "mic_alsa.h"
+#include "mic_queue.h"
 
 #include <SDL2/SDL.h>
 #include <sched.h>
@@ -263,7 +265,8 @@ const char* kUsage =
     "  --autoload      start from the auto slot (emu.autosave's state) when there is one\n"
     "  --no-autoload   ignore it for this run, whatever emu.autoload says\n"
     "  --saves DIR     battery saves go in DIR (paths.saves; default beside the ROM). A game's\n"
-    "                  <rom>.dsv there (DeSmuME's or DraStic's) is used in place of <rom>.sav\n"
+    "                  <rom>.dsv (DraStic) or <rom>.srm (RetroArch) there or beside the ROM is\n"
+    "                  used as found; with more than one, the game asks (emu.save_file)\n"
     "  --states DIR    save states and the auto slot go in DIR (paths.states; default beside the ROM)\n"
     "  --save F        battery save to start from, instead of <rom>.sav\n"
     "                  (a --replay never writes the save back, so a scene repeats)\n"
@@ -326,17 +329,10 @@ std::string save_path(const std::string& rom, const std::string& dir) {
   return dir.empty() ? rom_stem(rom) + ".sav" : dir + "/" + base_name(rom_stem(rom)) + ".sav";
 }
 
-// A DS game's battery save: the .dsv DeSmuME and DraStic keep, where there is
-// one, used in place (read, and written back as it was found: see
-// g_dsv_footer); otherwise our own raw .sav. A .dsv is never created here.
-std::string cart_save_path(const std::string& rom, const std::string& dir) {
-  const std::string sav = save_path(rom, dir);
-  const std::string dsv = sav.substr(0, sav.size() - 4) + ".dsv";
-  struct stat st;
-  if (stat(dsv.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return sav;
-  if (stat(sav.c_str(), &st) == 0) std::fprintf(stderr, "save: using %s; the .sav beside it is left alone\n", dsv.c_str());
-  return dsv;
-}
+// The battery save's file, and the GBA game's, are chosen when the game
+// starts (save_file.h): emu.save_file / slot2.gba_save_file, else the one
+// file there is, else the player picks.
+std::string strip_ext(const std::string& p) { return p.substr(0, p.size() - 4); }
 
 // video.aa: false / true. On the GPU raster true is 4x MSAA; the CPU raster
 // shows the hardware's blend. The older mode words still read: accurate /
@@ -402,9 +398,9 @@ std::vector<std::string> camera_images(const ds::sdl::Config& cfg) {
 }
 
 // DeSmuME ends a .dsv with a 122-byte footer: a line of text, the chip's
-// parameters, a version and a cookie. The save loaded from such a file is
-// written back with it, so DeSmuME goes on reading the file; DraStic's .dsv is
-// the bare image and has none. Empty for any other save.
+// parameters, a version and a cookie, and DraStic writes it too. The save
+// loaded from such a file is written back with it, so the other emulator goes
+// on reading the file; a .dsv without one stays bare. Empty for any other save.
 std::vector<u8> g_dsv_footer;
 constexpr size_t kDsvFooter = 122;
 
@@ -412,19 +408,18 @@ bool load_save(NDS& nds, const std::string& path) {
   const ds::sdl::OffRealtime off_rt;
   g_dsv_footer.clear();
   if (!nds.cart) return true;
-  FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) {
-    if (errno != ENOENT) { std::fprintf(stderr, "save: cannot open %s: %s\n", path.c_str(), std::strerror(errno)); return false; }
-    if (!nds.cart->save_type_listed()) VLOG("save: game code not in the save list; the chip is detected on first use\n");
-    return true;
-  }
   std::vector<u8> data;
-  u8 buf[65536];
-  for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + got);
+  std::string read_err;
   // A read cut short is not a save of another size: nothing is loaded, and no .bak is made from the part read.
-  const bool read_error = std::ferror(f) != 0;
-  std::fclose(f);
-  if (read_error) { std::fprintf(stderr, "save: cannot read %s (stopped after %zu bytes)\n", path.c_str(), data.size()); return false; }
+  switch (ds::sdl::read_save_file(path, data, read_err)) {
+    case ds::sdl::ReadResult::Missing:
+      if (!nds.cart->save_type_listed()) VLOG("save: game code not in the save list; the chip is detected on first use\n");
+      return true;
+    case ds::sdl::ReadResult::Error: std::fprintf(stderr, "save: %s\n", read_err.c_str()); return false;
+    case ds::sdl::ReadResult::Ok: break;
+  }
+  // RetroArch reads a bare .srm whatever its compression setting, so it is written back bare.
+  if (ds::sdl::is_rzip_file(path)) std::fprintf(stderr, "save: %s is RetroArch-compressed; it is written back uncompressed, which RetroArch reads\n", path.c_str());
   const ds::cart::Cart::SaveLoad r = nds.cart->load_save(data.data(), data.size());
   if (data.size() >= kDsvFooter && !std::memcmp(data.data() + data.size() - 16, "|-DESMUME SAVE-|", 16)) {
     g_dsv_footer.assign(data.end() - kDsvFooter, data.end());
@@ -939,7 +934,8 @@ struct Session {
   std::string game_ini;         // per-game settings; empty when there is no cart
   std::string states_dir;       // save states (and the autosave's PNG)
   std::string shots_dir;        // manual screenshots (F9); paths.screenshots, else states_dir
-  std::string sav;              // battery save
+  std::string sav;              // battery save: the .sav until the game starts and one is chosen
+  bool sav_pinned = false;      // --save named it
   std::string gba_sav;          // the slot-2 GBA game's save; empty with no game in slot 2
   std::string cheats_on_path;   // which cheats are on, one name per line
   ds::cheat::GameCheats cheats; // the database entry for this ROM; the menu points at its groups
@@ -959,7 +955,8 @@ void Session::open(NDS& nds, const ds::sdl::Config& cfg, const std::string& rom,
   states_dir = cfg.str("paths.states", rom_dir);
   shots_dir = cfg.str("paths.screenshots", states_dir);
   g_state_key = state_key_for(nds, states_dir);
-  sav = save_arg ? std::string(save_arg) : cart_save_path(rom_path, cfg.str("paths.saves"));
+  sav = save_arg ? std::string(save_arg) : save_path(rom_path, cfg.str("paths.saves"));
+  sav_pinned = save_arg != nullptr;
   game_ini.clear();
   if (nds.cart) {
     game_ini = ds::sdl::Config::game_path_rom(rom_path);
@@ -1662,6 +1659,22 @@ static int run(int argc, char** argv) {
   const std::string dsi_fw = cfg.str("paths.dsi_firmware");
   const bool have_dsi_fw = !dsi_fw.empty() && std::filesystem::exists(dsi_fw);
   const std::string fw = dsi_mode && have_dsi_fw && !cli.has("paths.firmware") ? dsi_fw : cfg.str("paths.firmware");
+  // One owner for the DS and the DSi (emu.dsi_user_sync, on by default): both
+  // firmware images keep their settings in the same override
+  // (paths.firmware_override, else beside the DS dump, else beside the DSi's),
+  // and the DSi's TWLCFG follows it (NDS::sync_dsi_owner). Off, the DSi
+  // firmware has its own override beside its dump and TWLCFG is left alone.
+  const bool owner_sync = cfg.flag("emu.dsi_user_sync", true);
+  auto override_for = [&](const std::string& image) -> std::string {
+    const bool dsi_image = !dsi_fw.empty() && image == dsi_fw;
+    if (!dsi_image || owner_sync) {
+      const std::string set = cfg.str("paths.firmware_override");
+      if (!set.empty()) return set;
+      const std::string ds_fw = cfg.str("paths.firmware");
+      if (!ds_fw.empty() && std::filesystem::exists(ds_fw)) return ds_fw + ".ovr";
+    }
+    return image + ".ovr";
+  };
   const std::string dsi_bios9i = bios9i ? std::string(bios9i) : cfg.str("paths.bios9i");
   const std::string dsi_bios7i = bios7i ? std::string(bios7i) : cfg.str("paths.bios7i");
   auto have_dsi_bios = [&] { return !dsi_bios9i.empty() && !dsi_bios7i.empty() && std::filesystem::exists(dsi_bios9i) && std::filesystem::exists(dsi_bios7i); };
@@ -1907,9 +1920,11 @@ static int run(int argc, char** argv) {
     std::fprintf(stderr, "console: DSi (EXPERIMENTAL)\n");
   }
   nds.reset();
-  // Sidecar beside the dump, not written into it. None in DSi mode.
-  std::string fw_override = dsi_mode ? std::string() : cfg.str("paths.firmware_override", fw + ".ovr");
-  if (!nds.firmware_synthetic && !fw_override.empty()) {
+  // Sidecar beside the dump, not written into it (override_for above).
+  std::string fw_override = nds.firmware_synthetic ? std::string() : override_for(fw);
+  u64 fw_saved_writes = 0, fw_writes_seen = 0, fw_quiet_since = 0;
+  auto load_fw_settings = [&] {
+    if (nds.firmware_synthetic || fw_override.empty()) return;
     std::string err;
     if (!nds.load_firmware_override(fw_override, err)) {
       if (err != "cannot open") std::fprintf(stderr, "firmware settings: %s: %s\n", fw_override.c_str(), err.c_str());
@@ -1918,7 +1933,32 @@ static int run(int argc, char** argv) {
     } else {
       std::fprintf(stderr, "firmware settings: %s -- warning: %s\n", fw_override.c_str(), err.c_str());
     }
-  }
+    fw_saved_writes = fw_writes_seen = nds.fw_writes;   // what it holds is on disk already
+  };
+  auto save_fw_settings = [&] {
+    if (replay || fw_override.empty() || nds.fw_writes == fw_saved_writes) return;
+    fw_saved_writes = nds.fw_writes;
+    std::string err;
+    if (!nds.save_firmware_override(fw_override, err)) std::fprintf(stderr, "firmware settings: cannot save %s: %s\n", fw_override.c_str(), err.c_str());
+    else VLOG("firmware settings: saved to %s\n", fw_override.c_str());
+  };
+  // The owner's settings between the firmware and a real NAND's TWLCFG, after
+  // the NAND's sidecar is in and before the guest runs. A TWLCFG it rewrites
+  // goes out to `nand_paths` first, then the fingerprints saying so.
+  auto sync_owner = [&](const ds::io::NandPersistPaths& nand_paths) {
+    if (!owner_sync || replay || nds.firmware_synthetic || fw_override.empty() || !nds.dsi_nand.valid() || nds.dsi_nand_synthetic) return;
+    const u64 before = nds.dsi_nand.writes;
+    std::vector<std::string> notes;
+    nds.sync_dsi_owner(notes);
+    for (const std::string& n : notes) std::fprintf(stderr, "dsi: %s\n", n.c_str());
+    if (nds.dsi_nand.writes != before) {
+      const ds::io::NandPersistReport r = ds::io::nand_export(nds.dsi_nand, nds.bus.bios7i.get(), nand_paths);
+      for (const std::string& n : r.notes) std::fprintf(stderr, "dsi: %s\n", n.c_str());
+    }
+    save_fw_settings();
+  };
+  load_fw_settings();
+  if (dsi_mode && nds.dsi_nand_boot && dsi_nand) sync_owner(ds::io::NandPersistPaths::beside(dsi_nand, cfg.str("paths.saves")));
   VideoSetup vs;
   if (!parse_video(cfg, vs)) return 2;
   const u32& grid = vs.grid;
@@ -2350,7 +2390,9 @@ sdl_ready:
       std::fprintf(stderr, "dsi: font %s not found; using DSperate's own\n", nds.dsi_font_path.c_str());
       nds.dsi_font_path.clear();
     }
-    if (!nds.prepare_dsi_hle(user, &err, &made)) { std::fprintf(stderr, "dsi: %s\n", err.c_str()); return false; }
+    ds::bios::UserSettings owner = user;   // [user]; a real firmware's own settings when the two are one owner
+    if (owner_sync && !nds.firmware_synthetic) nds.read_user_settings(owner);
+    if (!nds.prepare_dsi_hle(owner, &err, &made)) { std::fprintf(stderr, "dsi: %s\n", err.c_str()); return false; }
     for (const std::string& m : made) std::fprintf(stderr, "dsi: %s\n", m.c_str());
     return true;
   };
@@ -2408,6 +2450,114 @@ sdl_ready:
     const std::string r = cfg.str("slot2.rumble", "auto");
     return r == "on" || (r == "auto" && !slot2_fixed && input.has_rumble());
   };
+  // A prompt before the game starts: `rows` to pick from, then a "don't ask
+  // again" toggle. A picks; B (and a quit) gives `on_back` with nothing kept.
+  auto run_picker = [&](const char* title, const char* note, const std::vector<std::string>& rows, int sel,
+                        const char* remember_label, const char* hint, int on_back, bool& remember) -> int {
+    const int toggle = static_cast<int>(rows.size());
+    std::vector<std::string> shown = rows;
+    bool moving = false;
+    int picked = -1;
+    remember = false;
+    Uint32 moved_at = SDL_GetTicks(), drawn_at = 0;
+    input.set_menu_open(true);
+    display.set_page(true);
+    for (bool dirty = true; picked < 0;) {
+      SDL_Event e;
+      while (SDL_PollEvent(&e)) input.handle(e, display, dual_window ? &display2 : nullptr);
+      if (input.quit() || g_signalled) { picked = on_back; remember = false; break; }
+      using B = ds::io::Io::Button;
+      const u32 p = input.take_menu_presses();
+      const auto pressed = [&](u32 b) { return ((p >> b) & 1) != 0; };
+      if (pressed(B::BTN_UP) || pressed(B::BTN_DOWN)) {
+        sel = (sel + (pressed(B::BTN_UP) ? toggle : 1)) % (toggle + 1);
+        moved_at = SDL_GetTicks();
+        dirty = true;
+      }
+      if (pressed(B::BTN_A)) {
+        if (sel == toggle) { remember = !remember; dirty = true; }
+        else picked = sel;
+      }
+      if (pressed(B::BTN_B)) { picked = on_back; remember = false; }
+      // Redrawn now and then even unchanged: right after startup a Wayland
+      // window can drop the first frames committed before it is configured.
+      if ((dirty || moving || SDL_GetTicks() - drawn_at >= 200) && picked < 0) {
+        dirty = false;
+        drawn_at = SDL_GetTicks();
+        draw_overlay_frame([&](const ds::sdl::Canvas& c) {
+          moving = ds::sdl::draw_picker(c, title, note, shown, sel, remember, remember_label, hint, SDL_GetTicks() - moved_at);
+        });
+        display.flush();
+        if (dual_window) display2.flush();
+      }
+      SDL_Delay(moving ? 30 : 10);
+    }
+    (void)input.take_actions();   // a hotkey pressed over the prompt is not for the game
+    input.set_menu_open(false);
+    display.set_page(false);
+    return picked;
+  };
+  // Keeps `key` = `value` in the game's own file ("don't ask again").
+  auto remember_for_game = [&](const char* key, const std::string& value) {
+    cfg.set(key, value);
+    if (session.game_ini.empty()) return;
+    if (!ds::sdl::Config::store(session.game_ini, key, value)) std::fprintf(stderr, "settings: cannot write %s\n", session.game_ini.c_str());
+    else VLOG("settings: %s = %s kept for this game in %s\n", key, value.c_str(), session.game_ini.c_str());
+  };
+  // Which save file a game uses (save_file.h). `stems`: the saves folder's
+  // <name> first, then the one beside the ROM. `key` forces a kind; under auto
+  // the one file there is is used, several are offered (under --record or
+  // --replay, the first of `kinds` found, so a run starts the same way).
+  auto choose_save_file = [&](const char* key, const std::vector<ds::sdl::SaveKind>& kinds, const std::vector<std::string>& stems,
+                              const char* what) -> std::string {
+    using ds::sdl::SaveKind;
+    const std::string setting = cfg.str(key, "auto");
+    const std::vector<ds::sdl::SaveFile> found = ds::sdl::find_saves(stems, kinds);
+    SaveKind forced;
+    if (ds::sdl::parse_save_kind(setting, forced) && std::find(kinds.begin(), kinds.end(), forced) != kinds.end()) {
+      for (const ds::sdl::SaveFile& f : found)
+        if (f.kind == forced) return f.path;
+      const std::string made = stems[0] + ds::sdl::save_ext(forced);
+      VLOG("%s: %s = %s and there is none yet; the first save makes %s\n", what, key, setting.c_str(), made.c_str());
+      return made;
+    }
+    if (setting != "auto") std::fprintf(stderr, "%s: %s = %s is not one of auto | %s; auto\n", what, key, setting.c_str(), kinds.size() == 3 ? "sav | dsv | srm" : "sav | srm");
+    if (found.empty()) return stems[0] + ".sav";
+    if (found.size() == 1) return found[0].path;
+    if (slot2_fixed) {
+      std::fprintf(stderr, "%s: several save files; %s for the recording or replay\n", what, found[0].path.c_str());
+      return found[0].path;
+    }
+    const int def = ds::sdl::newest_save(found);
+    std::vector<std::string> rows;
+    for (const ds::sdl::SaveFile& f : found) {
+      const char* tag = f.kind == SaveKind::Dsv ? tr("DRASTIC") : f.kind == SaveKind::Srm ? tr("RETROARCH") : tr("RAW");
+      std::string ext = ds::sdl::save_ext(f.kind);
+      for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      char when[32] = "";
+      const std::time_t t = static_cast<std::time_t>(f.mtime);
+      if (const std::tm* tm = std::localtime(&t)) std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", tm);
+      const uint64_t kb = (f.bytes + 1023) / 1024;
+      std::string row = std::string(tag) + " (" + ext + ")  " + when + "  " + std::to_string(kb) + " KB";
+      if (f.blank) row += std::string("  ") + tr("BLANK");
+      if (f.compressed) row += std::string("  ") + tr("COMPRESSED");
+      if (f.beside_rom) row += std::string("  ") + tr("BESIDE THE ROM");
+      rows.push_back(row);
+    }
+    bool remember = false;
+    const int picked = run_picker(tr("SAVE FILE"), tr("THIS GAME HAS MORE THAN ONE SAVE"), rows, def, tr("DON'T ASK AGAIN FOR THIS GAME"),
+                                  tr("A USE THIS SAVE   B THE NEWEST"), def, remember);
+    const ds::sdl::SaveFile& f = found[static_cast<size_t>(picked)];
+    std::fprintf(stderr, "%s: using %s; the other save files are left alone\n", what, f.path.c_str());
+    if (remember) remember_for_game(key, ds::sdl::save_kind_name(f.kind));
+    return f.path;
+  };
+  auto choose_cart_save = [&]() -> std::string {
+    if (session.sav_pinned || !nds.cart) return session.sav;
+    using ds::sdl::SaveKind;
+    return choose_save_file("emu.save_file", {SaveKind::Sav, SaveKind::Dsv, SaveKind::Srm},
+                            {strip_ext(save_path(session.rom_path, cfg.str("paths.saves"))), rom_stem(session.rom_path)}, "save");
+  };
   auto fill_slot2 = [&](const std::string& gba) {
     nds.slot2.reset();
     session.gba_sav.clear();
@@ -2416,9 +2566,18 @@ sdl_ready:
     input.set_motion_stick("");
     if (nds.dsi || !nds.cart) return;
     if (!gba.empty()) {
-      const std::string sav = gba_save_path(gba, cfg);
+      using ds::sdl::SaveKind;
+      std::string sav = choose_save_file("slot2.gba_save_file", {SaveKind::Sav, SaveKind::Srm},
+                                         {strip_ext(gba_save_path(gba, cfg)), rom_stem(gba)}, "slot2");
+      std::vector<u8> save;
       std::string err;
-      if (std::unique_ptr<ds::slot2::GameCart> g = ds::slot2::load_game(gba, sav, err)) {
+      if (ds::sdl::read_save_file(sav, save, err) == ds::sdl::ReadResult::Error) {
+        // Not written to either: the game's first save would replace one nobody has seen.
+        std::fprintf(stderr, "slot2: %s; the GBA game runs without its save, and nothing is written\n", err.c_str());
+        sav.clear();
+        save.clear();
+      }
+      if (std::unique_ptr<ds::slot2::GameCart> g = ds::slot2::load_game_with_save(gba, std::move(save), err)) {
         g->set_light_level(cfg.num("slot2.solar", 5));
         std::fprintf(stderr, "slot2: %s [%s], save %s%s\n", rom_stem(base_name(gba)).c_str(), g->game_code(),
                      ds::slot2::save_type_name(g->save_type()), g->solar_sensor() ? ", solar sensor" : "");
@@ -2469,59 +2628,20 @@ sdl_ready:
       if (offers[i].path == fixed) sel = static_cast<int>(i);
     }
     rows.push_back(rumble_wanted() ? tr("NO GBA GAME (RUMBLE PAK)") : tr("NO GBA GAME"));
-    const int none = static_cast<int>(rows.size()) - 1, toggle = none + 1;
+    const int none = static_cast<int>(rows.size()) - 1;
     if (cfg.str("slot2.gba") == "none") sel = none;
-    bool remember = false, moving = false;
-    int picked = -1;
-    Uint32 moved_at = SDL_GetTicks(), drawn_at = 0;
-    input.set_menu_open(true);
-    display.set_page(true);
-    for (bool dirty = true; picked < 0;) {
-      SDL_Event e;
-      while (SDL_PollEvent(&e)) input.handle(e, display, dual_window ? &display2 : nullptr);
-      if (input.quit() || g_signalled) { picked = none; break; }
-      using B = ds::io::Io::Button;
-      const u32 p = input.take_menu_presses();
-      const auto pressed = [&](u32 b) { return ((p >> b) & 1) != 0; };
-      if (pressed(B::BTN_UP) || pressed(B::BTN_DOWN)) {
-        sel = (sel + (pressed(B::BTN_UP) ? toggle : 1)) % (toggle + 1);
-        moved_at = SDL_GetTicks();
-        dirty = true;
-      }
-      if (pressed(B::BTN_A)) {
-        if (sel == toggle) { remember = !remember; dirty = true; }
-        else picked = sel;
-      }
-      if (pressed(B::BTN_B)) { picked = none; remember = false; }   // B: nothing this time, nothing kept
-      // Redrawn now and then even unchanged: right after startup a Wayland
-      // window can drop the first frames committed before it is configured.
-      if ((dirty || moving || SDL_GetTicks() - drawn_at >= 200) && picked < 0) {
-        dirty = false;
-        drawn_at = SDL_GetTicks();
-        draw_overlay_frame([&](const ds::sdl::Canvas& c) {
-          moving = ds::sdl::draw_picker(c, tr("GBA CARTRIDGE"), tr("THIS GAME SUPPORTS THESE"), rows, sel, remember, tr("DON'T ASK AGAIN FOR THIS GAME"),
-                                        tr("A INSERT   B NO GBA GAME"), SDL_GetTicks() - moved_at);
-        });
-        display.flush();
-        if (dual_window) display2.flush();
-      }
-      SDL_Delay(moving ? 30 : 10);
-    }
-    (void)input.take_actions();   // a hotkey pressed over the prompt is not for the game
-    input.set_menu_open(false);
-    display.set_page(false);
+    bool remember = false;
+    const int picked = run_picker(tr("GBA CARTRIDGE"), tr("THIS GAME SUPPORTS THESE"), rows, sel, tr("DON'T ASK AGAIN FOR THIS GAME"),
+                                  tr("A INSERT   B NO GBA GAME"), none, remember);
     const std::string path = picked < none ? offers[static_cast<size_t>(picked)].path : std::string();
     if (remember && !session.game_ini.empty()) {
-      const std::string v = path.empty() ? "none" : gba_setting(path, cfg);
-      for (const auto& [k, val] : {std::pair<const char*, std::string>{"slot2.ask", "false"}, {"slot2.gba", v}}) {
-        cfg.set(k, val);
-        if (!ds::sdl::Config::store(session.game_ini, k, val)) std::fprintf(stderr, "settings: cannot write %s\n", session.game_ini.c_str());
-      }
-      VLOG("slot2: remembered %s for this game in %s\n", v.c_str(), session.game_ini.c_str());
+      remember_for_game("slot2.ask", "false");
+      remember_for_game("slot2.gba", path.empty() ? "none" : gba_setting(path, cfg));
     }
     return path;
   };
   fill_slot2(choose_slot2());
+  session.sav = choose_cart_save();
   // A replay must start from the same battery save every time, so it's loaded read-only.
   if (!load_save(nds, session.sav)) { start_failed(rom_path, tr("SAVE CANNOT BE READ")); return quit_early(1); }
   const bool save_readonly = replay != nullptr;
@@ -2560,16 +2680,19 @@ sdl_ready:
   startup_off_rt.reset();
   ds::sdl::Lid lid;
   if (!replay) lid.open();
-  std::vector<s16> mic, mic_raw, mic_queue;
+  std::vector<s16> mic, mic_raw;
   // ADC sits well off zero; one-pole DC blocker, ~25 Hz at 32768 Hz.
-  // audio.mic_gain scales what remains (default 0.25).
+  // audio.mic_gain scales what remains (default 0.75).
   double dc = 0.0;
   // Noise gate: floor is the slowest-rising rms seen; a frame under
-  // audio.mic_gate times it (default 5, 0 = off) is sent as silence.
+  // audio.mic_gate times it (default 5, 0 = off) is sent as silence. Only
+  // while the game reads the touchscreen controller's AUX input (loudness
+  // detection): a recording through the DSi's microphone FIFO or DSP keeps
+  // every frame, as gating it cut speech into 16 ms pieces.
   const double mic_gate = cfg.real("audio.mic_gate", 5.0);
   double mic_floor = 1e9;
-  const double mic_gain = cfg.real("audio.mic_gain", 0.25);
-  const size_t mic_per_frame = ds::spu::Spu::SAMPLE_RATE * ds::CYCLES_PER_FRAME / ds::ARM9_CLOCK_HZ;   // 547
+  const double mic_gain = cfg.real("audio.mic_gain", 0.75);
+  ds::sdl::MicQueue mic_queue(double(ds::spu::Spu::SAMPLE_RATE) * ds::CYCLES_PER_FRAME / ds::ARM9_CLOCK_HZ);   // ~547.7 a frame
 
   // Wall-clock pacing when there is no audio queue to pace against.
   const double frame_ns = 1e9 * ds::CYCLES_PER_FRAME / ds::ARM9_CLOCK_HZ;
@@ -2810,7 +2933,7 @@ sdl_ready:
     if (r.saves || r.photos) std::fprintf(stderr, "dsi: restored %d title saves, %d photos\n", r.saves, r.photos);
     for (const std::string& n : r.notes) std::fprintf(stderr, "dsi: %s\n", n.c_str());
   };
-  if (dsi_hle) import_dsiware_saves();
+  if (dsi_hle) { import_dsiware_saves(); sync_owner(dsi_paths); }
   u64 nand_writes_seen = nds.dsi_nand.writes, nand_quiet_since = 0, nand_exported = nds.dsi_nand.writes;
   auto flush_dsi = [&] {
     if (!dsi_mode || save_readonly || nds.dsi_nand.writes == nand_exported) return;
@@ -2835,6 +2958,7 @@ sdl_ready:
     if (!save_readonly) write_gba_save(nds, session.gba_sav);
     flush_dsi();
     flush_sd();
+    save_fw_settings();
   };
   // The slot-2 GBA game's save goes out like the battery save, once writes
   // have stopped for a second. The Rumble Pak's motor follows the game: any
@@ -3937,7 +4061,7 @@ sdl_ready:
         return;
       }
       if (!open_dsi_sd()) return;
-      // Replaces the DS firmware; its settings sidecar left alone from here on.
+      // Replaces the DS firmware (its settings saved by flush_save above); the DSi's takes its override.
       if (have_dsi_fw && !cli.has("paths.firmware") && fw != dsi_fw) {
         if (!nds.load_bios(bios9, bios7, dsi_fw, user, &err)) {
           std::fprintf(stderr, "launcher: dsi firmware: %s\n", err.c_str());
@@ -3945,8 +4069,9 @@ sdl_ready:
           return;
         }
         nds.set_wifi_mac_suffix(static_cast<u32>(cfg.num("net.mac_suffix", 0)));
-        fw_override.clear();
-        host.fw_override.clear();
+        fw_override = nds.firmware_synthetic ? std::string() : override_for(dsi_fw);
+        host.fw_override = fw_override;
+        load_fw_settings();
         VLOG("launcher: DSi firmware %s\n", dsi_fw.c_str());
       }
       nds.dsi_nand.close();
@@ -4000,6 +4125,7 @@ sdl_ready:
     if (pick_dsi) {
       dsi_paths = pick_shortcut ? ds::io::NandPersistPaths::beside(shortcut_nand, cfg.str("paths.saves")) : hle_paths(pick);
       import_dsiware_saves();
+      sync_owner(dsi_paths);
       nand_writes_seen = nand_exported = nds.dsi_nand.writes;
       std::fprintf(stderr, "launcher: %s on the DSi (EXPERIMENTAL)\n", pick.c_str());
     }
@@ -4016,6 +4142,7 @@ sdl_ready:
     session.load_enabled(nds);
     session.refresh_analog(nds, cfg);
     fill_slot2(choose_slot2());
+    session.sav = choose_cart_save();
     rumble_seen = gba_writes_seen = 0;
     if (!load_save(nds, session.sav)) {
       // Nothing of this game may be written over a save that could not be read.
@@ -4352,19 +4479,17 @@ sdl_ready:
           const double y = (v - dc) * mic_gain;
           v = static_cast<s16>(y > 32767 ? 32767 : (y < -32768 ? -32768 : y));
         }
-        // Capture arrives in bursts; queue and hand out a frame at a time,
-        // dropping backlog so a stall doesn't turn into latency.
-        mic_queue.insert(mic_queue.end(), mic_raw.begin(), mic_raw.end());
-        if (mic_queue.size() > mic_per_frame * 4) mic_queue.erase(mic_queue.begin(), mic_queue.end() - mic_per_frame * 2);
-        const size_t take = mic_queue.size() < mic_per_frame ? mic_queue.size() : mic_per_frame;
-        mic.assign(mic_queue.begin(), mic_queue.begin() + take);
-        mic_queue.erase(mic_queue.begin(), mic_queue.begin() + take);
+        // Capture arrives in bursts (1024 samples every other frame from ALSA
+        // on the RG DS Plus); the queue keeps a reserve so every frame gets a
+        // whole frame's worth: the core spreads a short frame across the
+        // frame, playing it slow.
+        mic_queue.frame(mic_raw.data(), mic_raw.size(), mic);
         if (mic_gate > 0 && !mic.empty()) {
           double sq = 0;
           for (s16 v : mic) sq += double(v) * v;
           const double rms = std::sqrt(sq / mic.size());
           mic_floor = rms < mic_floor ? rms : mic_floor + (rms - mic_floor) * 0.002;   // drops at once, creeps up
-          if (rms < mic_floor * mic_gate + 16) std::fill(mic.begin(), mic.end(), 0);
+          if (rms < mic_floor * mic_gate + 16 && nds.io.mic_aux_recent()) std::fill(mic.begin(), mic.end(), 0);
         }
       }
       if (static const bool mic_log = std::getenv("DS_MIC_LOG") != nullptr; mic_log) {
@@ -4372,7 +4497,8 @@ sdl_ready:
         for (s16 v : mic) { msq += double(v) * v; if (std::abs(int(v)) > mpeak) mpeak = std::abs(int(v)); }
         mtotal += static_cast<u32>(mic.size());
         if (++mframes == 60) {
-          std::fprintf(stderr, "[mic] capture: %u samples/60 frames, peak %d, rms %.0f\n", mtotal, mpeak, mtotal ? std::sqrt(msq / mtotal) : 0.0);
+          std::fprintf(stderr, "[mic] capture: %u samples/60 frames, peak %d, rms %.0f, queue %zu (reserve %.0f), %u underruns, gate %s\n", mtotal, mpeak, mtotal ? std::sqrt(msq / mtotal) : 0.0,
+                       mic_queue.level(), mic_queue.target(), mic_queue.underruns(), mic_gate > 0 && nds.io.mic_aux_recent() ? "on" : "off");
           mframes = mtotal = 0; mpeak = 0; msq = 0;
         }
       }
@@ -4447,7 +4573,8 @@ sdl_ready:
     // It is how a raster above 1x (video.gpu3d_scale) reaches the panel. At
     // 1x, where the readback is nearly free, it only costs the present's GPU
     // time, so there it is off unless DS_MERGE3D=1 asks (=0: never, and a
-    // finer raster shows as its 1x record).
+    // finer raster shows as its 1x record), or the raster wants it at 1x
+    // (Raster3D::merge_at_1x: Imagination).
     {
       static const int merge_env = [] { const char* e = std::getenv("DS_MERGE3D"); return e && *e ? std::atoi(e) != 0 : -1; }();
       // The raster follows the setting and the windows (rebuilt at its next frame; frames in between show at the old scale).
@@ -4460,7 +4587,7 @@ sdl_ready:
         }
         r3.set_gpu_scale(want);
       }
-      const bool merge3d = merge_env >= 0 ? merge_env != 0 : nds.gpu3d.renderer().gpu_scale() > 1;
+      const bool merge3d = merge_env >= 0 ? merge_env != 0 : nds.gpu3d.renderer().gpu_scale() > 1 || nds.gpu3d.renderer().gpu_merge_at_1x();
       nds.gpu.set_split3d_present(merge3d && display.merge3d_ok() && (!dual_window || display2.merge3d_ok()));
     }
     const bool skipped = nds.gpu.will_skip_frame();
@@ -4659,13 +4786,7 @@ sdl_ready:
     }
     if (nds.power_off) {
       if (boot_firmware) {
-        std::string err;
-        if (fw_override.empty()) {
-          // DSi mode: nothing is kept (see fw_override)
-        } else if (nds.firmware_override_dirty() && !nds.save_firmware_override(fw_override, err))
-          std::fprintf(stderr, "firmware settings: cannot save %s: %s\n", fw_override.c_str(), err.c_str());
-        else if (nds.firmware_override_dirty())
-          std::fprintf(stderr, "firmware settings: saved to %s\n", fw_override.c_str());
+        save_fw_settings();
         std::fprintf(stderr, "power off: rebooting the firmware\n");
         apply_cheat_changes();
         autosave_now();       // the reset below discards the session
@@ -5041,6 +5162,10 @@ sdl_ready:
     if (nds.slot2 && nds.slot2->rumble_events() != rumble_seen) {
       rumble_seen = nds.slot2->rumble_events();
       input.rumble(cfg.num("slot2.rumble_strength", 100), 40);
+    }
+    if (nds.fw_writes != fw_saved_writes) {   // the firmware's own settings menu, or DSi System Settings
+      if (nds.fw_writes != fw_writes_seen) { fw_writes_seen = nds.fw_writes; fw_quiet_since = frames; }
+      else if (frames - fw_quiet_since >= 60) save_fw_settings();
     }
     if (dsi_mode && nds.dsi_nand.writes != nand_exported) {
       if (nds.dsi_nand.writes != nand_writes_seen) { nand_writes_seen = nds.dsi_nand.writes; nand_quiet_since = frames; }

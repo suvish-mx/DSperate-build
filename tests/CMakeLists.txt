@@ -109,6 +109,17 @@ add_executable(test_config config_test.cpp ../src/frontend/sdl/config.cpp)
 target_link_libraries(test_config PRIVATE dsperate_core)
 add_test(NAME config COMMAND test_config)
 
+# Which file a battery save is in (.sav / .dsv / .srm), and RetroArch's rzip.
+add_executable(test_save_file save_file_test.cpp ../src/frontend/sdl/save_file.cpp)
+target_link_libraries(test_save_file PRIVATE dsperate_core)
+add_test(NAME save_file COMMAND test_save_file)
+
+# The microphone queue, also frontend code (header only): bursty capture in,
+# one steady frame of samples out.
+add_executable(test_mic_queue mic_queue_test.cpp)
+target_link_libraries(test_mic_queue PRIVATE dsperate_core)
+add_test(NAME mic_queue COMMAND test_mic_queue)
+
 # Input, for the menu's way back from a broken binding: the fallback layer and
 # the reachability warning both have to stay silent under the defaults, which
 # only a test will keep true. Guarded because it needs SDL2's headers, which
@@ -177,6 +188,11 @@ endif()
 add_executable(test_nand_fs nand_fs_test.cpp)
 target_link_libraries(test_nand_fs PRIVATE dsperate_core)
 add_test(NAME nand_fs COMMAND test_nand_fs)
+
+# The owner's settings between a DSi firmware and its NAND's TWLCFG, on a made-up NAND.
+add_executable(test_dsi_user_sync dsi_user_sync_test.cpp)
+target_link_libraries(test_dsi_user_sync PRIVATE dsperate_core)
+add_test(NAME dsi_user_sync COMMAND test_dsi_user_sync)
 
 add_executable(test_sd_card sd_card_test.cpp)
 target_link_libraries(test_sd_card PRIVATE dsperate_core)

@@ -136,13 +136,22 @@ elseif(DSPERATE_PGO STREQUAL "use")
   string(SUBSTRING "${_ds_pgo_stamp}" 0 12 _ds_pgo_stamp)
   add_compile_options(-DDSPERATE_PGO_PROFILE=${_ds_pgo_stamp})
   if(DSPERATE_PGO_STRICT)
-    add_compile_options(-Wno-error=coverage-mismatch)
+    # Each warning is one line, without GCC's source and caret lines (thousands of
+    # them, one function's location checksum after another), so a log filters them.
+    # Changes no code; outside the fingerprint (CMAKE_CXX_FLAGS alone).
+    add_compile_options(-Wno-error=coverage-mismatch -fno-diagnostics-show-caret)
   else()
     add_compile_options(-Wno-missing-profile -Wno-coverage-mismatch)
   endif()
 endif()
 
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+# LTO, unless the configure says otherwise: CI's sanitizer and minimal builds
+# pass -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF. They ship nothing, and with
+# LTO every test executable redid the whole program's optimisation at its link
+# (20 of the sanitizer job's 22 minutes).
+if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
