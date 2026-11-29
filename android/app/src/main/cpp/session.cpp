@@ -4,6 +4,7 @@
 
 #include "core/cheat/database.h"
 #include "core/cpu/timing_mode.h"
+#include "core/io/dsi_camera.h"
 #include "core/io/dsi_nand_persist.h"
 #include "core/gpu/vk/vk_device.h"
 #include "core/host_cores.h"
@@ -690,6 +691,15 @@ void Session::run_one_frame() {
     if (mic_in_.active()) { mic_in_.close(); mic_tried_ = false; }
     nds.io.set_mic(nullptr, 0);
   }
+  if (dsi_) {
+    // The DSi cameras: which one the game has on (the UI opens the phone's to match),
+    // and the phone's latest picture in front of the one it was taken for.
+    ds::io::DsiCamModule& cm = nds.io.cam;
+    cam_wanted_.store(cm.camera(0).activated() ? 0 : cm.camera(1).activated() ? 1 : -1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(cam_mu_);
+    if (cam_fresh_ && (cam_frame_for_ == 0 || cam_frame_for_ == 1)) cm.camera(static_cast<ds::u32>(cam_frame_for_)).set_frame(cam_frame_.data());
+    cam_fresh_ = false;
+  }
   const int shown = shown_.load(std::memory_order_relaxed);
   nds.gpu.set_screen_visible(0, (shown & 1) != 0);
   nds.gpu.set_screen_visible(1, (shown & 2) != 0);
@@ -919,6 +929,41 @@ void Session::run() {
     }
   }
   drain_jobs();
+}
+
+void Session::push_camera_frame(int which, const uint8_t* y, const uint8_t* u, const uint8_t* v, int w, int h,
+                                int y_stride, int uv_stride, int uv_pixel_stride, int rotation) {
+  if ((which != 0 && which != 1) || !y || !u || !v || w < 2 || h < 2) return;
+  // Upright RGB first (Android's camera YUV is full range, BT.601), then the core's own
+  // fill-and-crop into the sensor's 640x480 YUYV (DsiCamera::frame_from_rgb).
+  const bool sideways = rotation == 90 || rotation == 270;
+  const int ow = sideways ? h : w, oh = sideways ? w : h;
+  cam_rgb_.resize(static_cast<size_t>(ow) * oh * 3);
+  uint8_t* out = cam_rgb_.data();
+  for (int oy = 0; oy < oh; ++oy) {
+    for (int ox = 0; ox < ow; ++ox, out += 3) {
+      int sx, sy;
+      switch (rotation) {
+        case 90:  sx = oy;         sy = h - 1 - ox; break;
+        case 180: sx = w - 1 - ox; sy = h - 1 - oy; break;
+        case 270: sx = w - 1 - oy; sy = ox;         break;
+        default:  sx = ox;         sy = oy;         break;
+      }
+      const int Y = y[static_cast<size_t>(sy) * y_stride + sx];
+      const size_t c = static_cast<size_t>(sy / 2) * uv_stride + static_cast<size_t>(sx / 2) * uv_pixel_stride;
+      const int U = u[c] - 128, V = v[c] - 128;
+      const int r = Y + ((91881 * V) >> 16), g = Y - ((22554 * U + 46802 * V) >> 16), b = Y + ((116130 * U) >> 16);
+      out[0] = static_cast<uint8_t>(r < 0 ? 0 : r > 255 ? 255 : r);
+      out[1] = static_cast<uint8_t>(g < 0 ? 0 : g > 255 ? 255 : g);
+      out[2] = static_cast<uint8_t>(b < 0 ? 0 : b > 255 ? 255 : b);
+    }
+  }
+  cam_work_.resize(static_cast<size_t>(ds::io::DsiCamera::W) * ds::io::DsiCamera::H / 2);
+  ds::io::DsiCamera::frame_from_rgb(cam_rgb_.data(), ow, oh, cam_work_.data());
+  std::lock_guard<std::mutex> lk(cam_mu_);
+  cam_frame_.swap(cam_work_);
+  cam_frame_for_ = which;
+  cam_fresh_ = true;
 }
 
 } // namespace ninds

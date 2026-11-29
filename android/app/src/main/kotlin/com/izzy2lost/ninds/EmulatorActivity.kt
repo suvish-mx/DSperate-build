@@ -124,6 +124,23 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
         override fun run() = stepCursor()
     }
 
+    // The DSi cameras: the device's matching camera runs while the game has one on (CameraFeed).
+    private val cameraFeed by lazy { CameraFeed(this) }
+    private var cameraAsked = false
+    private val cameraTicker = object : Runnable {
+        override fun run() {
+            if (!booted) return
+            var wanted = if (settings.dsiCamera == "device") NativeLib.nativeCameraWanted() else -1
+            if (wanted >= 0 && !hasCameraPermission()) {
+                // Asked the first time a game turns a camera on; refused, it sees the colour bars.
+                if (!cameraAsked) { cameraAsked = true; askCamera.launch(Manifest.permission.CAMERA) }
+                wanted = -1
+            }
+            cameraFeed.update(wanted)
+            handler.postDelayed(this, 250)
+        }
+    }
+
     private val fpsTicker = object : Runnable {
         override fun run() {
             if (booted) cheevoPopups?.poll()
@@ -271,6 +288,7 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
         }
         cheevoPopups = Achievements.Popups(this, binding.root)
         handler.post(fpsTicker)
+        handler.post(cameraTicker)
     }
 
     // ---- The GBA slot, rumble and analog controls -------------------------------------------
@@ -442,6 +460,7 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        display?.let { cameraFeed.setRotation(it.rotation) }
         controls.relayout()
         updateLayout()
         // The menu open across a rotation: its grid follows the new orientation.
@@ -491,6 +510,12 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
         NativeLib.nativeSetAudioEnabled(settings.audio)
         NativeLib.nativeSetMicMode(micMode())
         updateLayout()
+    }
+
+    private fun hasCameraPermission() = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(this, R.string.camera_denied, Toast.LENGTH_LONG).show()
     }
 
     private fun hasMicPermission() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -1077,6 +1102,8 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
 
     private fun shutdownNative(save: Boolean) {
         if (!booted) return
+        handler.removeCallbacks(cameraTicker)
+        cameraFeed.stop()
         if (save && settings.autoSaveState) {
             val slot = SaveStateSlot(paths.stateDir(stem), SaveStateSlot.AUTO)
             val frame = NativeLib.nativeGetFrame()

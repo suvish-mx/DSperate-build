@@ -104,6 +104,8 @@ class Settings private constructor(private val file: File) {
     val volume get() = getInt(VOLUME, 100)
     /** off, blow (the MIC button only) or phone (the real microphone; the button still blows). */
     val micMode get() = getString(MIC_MODE, "blow")
+    /** device (the DSi's cameras see through this device's own) or bars (a test card). */
+    val dsiCamera get() = getString(DSI_CAMERA, "device")
 
     val touchControls get() = getBoolean(TOUCH_CONTROLS, true)
     val hideWithGamepad get() = getBoolean(HIDE_WITH_GAMEPAD, true)
@@ -212,6 +214,7 @@ class Settings private constructor(private val file: File) {
         const val AUDIO = "audio"
         const val VOLUME = "volume"
         const val MIC_MODE = "mic_mode"
+        const val DSI_CAMERA = "dsi_camera"
         const val TOUCH_CONTROLS = "touch_controls"
         const val HIDE_WITH_GAMEPAD = "hide_with_gamepad"
         const val CONTROLS_OPACITY = "controls_opacity"

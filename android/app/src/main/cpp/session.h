@@ -93,6 +93,14 @@ public:
   void set_volume(int percent) { audio_.set_volume(percent); }
   void set_audio_enabled(bool on) { audio_on_.store(on, std::memory_order_relaxed); }
   void set_screens_shown(bool top, bool bottom) { shown_.store((top ? 1 : 0) | (bottom ? 2 : 0), std::memory_order_relaxed); }
+  // DSi cameras. The one the game has on: -1 none, 0 the outer (the phone's back
+  // camera), 1 the inner (its front camera). Polled by the UI to open the phone's.
+  int camera_wanted() const { return cam_wanted_.load(std::memory_order_relaxed); }
+  // A picture from the phone's camera for DSi camera `which`: YUV 4:2:0 planes as
+  // Android hands them over, turned upright by `rotation` (0/90/180/270, clockwise).
+  // Any thread; the emulator thread puts it in front of the sensor at its next frame.
+  void push_camera_frame(int which, const uint8_t* y, const uint8_t* u, const uint8_t* v, int w, int h,
+                         int y_stride, int uv_stride, int uv_pixel_stride, int rotation);
 
   // Run on the emulator thread between frames; these block until done.
   std::string save_state(const std::string& path);
@@ -188,6 +196,13 @@ private:
   std::atomic<int16_t> analog_[4] = {};
   std::atomic<int> analog_zlzr_{0}, analog_state_{0}, slot2_kind_{0}, frets_{0}, strums_{0};
   std::atomic<uint32_t> rumble_events_{0};
+  std::atomic<int> cam_wanted_{-1};
+  std::mutex cam_mu_;
+  std::vector<uint32_t> cam_frame_;     // guarded by cam_mu_: the latest picture (YUYV, DsiCamera::W x H)
+  int cam_frame_for_ = -1;              // guarded: the DSi camera it is for
+  bool cam_fresh_ = false;              // guarded: not yet given to the sensor
+  std::vector<uint8_t> cam_rgb_;        // the camera's thread only
+  std::vector<uint32_t> cam_work_;      // the camera's thread only
 
   // Emulator thread only.
   std::string gba_save_;          // the GBA game's save file, when one is in slot 2

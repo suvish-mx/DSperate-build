@@ -274,6 +274,14 @@
         <item>blow</item>
         <item>phone</item>
     </string-array>
+    <string-array name="dsi_camera_entries">
+        <item>This device\'s cameras</item>
+        <item>Colour bars</item>
+    </string-array>
+    <string-array name="dsi_camera_values" translatable="false">
+        <item>device</item>
+        <item>bars</item>
+    </string-array>
     <string-array name="second_display_entries">
         <item>Bottom screen there</item>
         <item>Top screen there</item>

@@ -208,6 +208,14 @@
             app:key="mic_mode"
             app:title="@string/pref_mic"
             app:useSimpleSummaryProvider="true" />
+        <ListPreference
+            app:defaultValue="device"
+            app:entries="@array/dsi_camera_entries"
+            app:entryValues="@array/dsi_camera_values"
+            app:iconSpaceReserved="false"
+            app:key="dsi_camera"
+            app:title="@string/pref_dsi_camera"
+            app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/pref_cat_controls" app:iconSpaceReserved="false">

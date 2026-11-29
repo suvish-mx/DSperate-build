@@ -15,12 +15,22 @@
 
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
 namespace {
 
 std::unique_ptr<ninds::Session> g_session;
+// The camera's frames arrive on CameraX's thread, every other call on the UI's:
+// this keeps a frame from landing on a session being torn down or replaced.
+std::mutex g_cam_mu;
+void drop_session() {
+  if (!g_session) return;
+  g_session->stop();
+  std::lock_guard<std::mutex> lk(g_cam_mu);
+  g_session.reset();
+}
 
 std::string str(JNIEnv* env, jstring s) {
   if (!s) return {};
@@ -83,7 +93,7 @@ JNI_FN(jstring, nativeBoot)(JNIEnv* env, jobject, jint rom_fd, jstring rom_name,
                             jstring bios_dir, jboolean firmware_boot, jboolean jit, jboolean fast_timing, jboolean gpu3d,
                             jint gpu_scale, jint aa, jboolean rumble, jboolean guitar_grip, jboolean analog, jstring net_mode, jstring lan_address, jboolean audio, jint volume, jstring nickname, jstring message,
                             jint birthday_month, jint birthday_day, jint colour, jint language, jstring cheevos_user, jstring cheevos_token) {
-  if (g_session) { g_session->stop(); g_session.reset(); }
+  drop_session();
   ninds::SessionConfig cfg;
   cfg.rom_fd = rom_fd;
   cfg.rom_name = str(env, rom_name);
@@ -112,9 +122,9 @@ JNI_FN(jstring, nativeBoot)(JNIEnv* env, jobject, jint rom_fd, jstring rom_name,
   cfg.user.birthday_day = static_cast<ds::u8>(birthday_day < 1 || birthday_day > 31 ? 1 : birthday_day);
   cfg.user.favourite_colour = static_cast<ds::u8>(colour & 15);
   cfg.user.language = static_cast<ds::u8>(language < 0 || language > 5 ? 1 : language);
-  g_session = std::make_unique<ninds::Session>();
-  const std::string err = g_session->boot(cfg);
-  if (!err.empty()) g_session.reset();
+  auto made = std::make_unique<ninds::Session>();
+  const std::string err = made->boot(cfg);
+  if (err.empty()) { std::lock_guard<std::mutex> lk(g_cam_mu); g_session = std::move(made); }
   return jstr(env, err);
 }
 
@@ -165,7 +175,7 @@ JNI_FN(jstring, nativeLanStatus)(JNIEnv* env, jobject) {
 JNI_FN(void, nativeStart)(JNIEnv*, jobject) { if (auto* s = session()) s->start(); }
 
 JNI_FN(void, nativeShutdown)(JNIEnv*, jobject) {
-  if (g_session) { g_session->stop(); g_session.reset(); }
+  drop_session();
 }
 
 // display: 0 the device's own, 1 a second display (dual-screen device or external monitor).
@@ -195,6 +205,20 @@ JNI_FN(void, nativeSetTouch)(JNIEnv*, jobject, jint x, jint y, jboolean down) { 
 JNI_FN(void, nativeSetLid)(JNIEnv*, jobject, jboolean closed) { if (auto* s = session()) s->set_lid(closed); }
 JNI_FN(void, nativeSetMic)(JNIEnv*, jobject, jboolean on) { if (auto* s = session()) s->set_mic(on); }
 JNI_FN(void, nativeSetMicMode)(JNIEnv*, jobject, jint mode) { if (auto* s = session()) s->set_mic_mode(mode); }
+JNI_FN(jint, nativeCameraWanted)(JNIEnv*, jobject) { auto* s = session(); return s ? s->camera_wanted() : -1; }
+JNI_FN(void, nativeCameraFrame)(JNIEnv* env, jobject, jint which, jobject yb, jobject ub, jobject vb, jint w, jint h,
+                                jint y_stride, jint uv_stride, jint uv_pixel_stride, jint rotation) {
+  const auto* y = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yb));
+  const auto* u = static_cast<const uint8_t*>(env->GetDirectBufferAddress(ub));
+  const auto* v = static_cast<const uint8_t*>(env->GetDirectBufferAddress(vb));
+  if (!y || !u || !v || w < 2 || h < 2 || y_stride < w || uv_pixel_stride < 1 || uv_stride < (w / 2 - 1) * uv_pixel_stride + 1) return;
+  // The planes must hold every texel the conversion reads.
+  const jlong y_need = static_cast<jlong>(h - 1) * y_stride + w;
+  const jlong uv_need = static_cast<jlong>((h - 1) / 2) * uv_stride + static_cast<jlong>((w - 1) / 2) * uv_pixel_stride + 1;
+  if (env->GetDirectBufferCapacity(yb) < y_need || env->GetDirectBufferCapacity(ub) < uv_need || env->GetDirectBufferCapacity(vb) < uv_need) return;
+  std::lock_guard<std::mutex> lk(g_cam_mu);
+  if (g_session) g_session->push_camera_frame(which, y, u, v, w, h, y_stride, uv_stride, uv_pixel_stride, rotation);
+}
 JNI_FN(void, nativeSetFastForward)(JNIEnv*, jobject, jboolean on) { if (auto* s = session()) s->set_fast_forward(on); }
 JNI_FN(void, nativeSetFastForwardSpeed)(JNIEnv*, jobject, jint m) { if (auto* s = session()) s->set_ff_speed(m); }
 JNI_FN(void, nativeSetFrameskip)(JNIEnv*, jobject, jint n) { if (auto* s = session()) s->set_frameskip(n); }

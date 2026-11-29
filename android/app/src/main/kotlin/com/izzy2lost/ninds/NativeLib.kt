@@ -75,6 +75,11 @@ object NativeLib {
     external fun nativeSetMic(blowing: Boolean)
     /** 0 = off, 1 = the blow button only, 2 = the phone's microphone. */
     external fun nativeSetMicMode(mode: Int)
+    /** The DSi camera the game has on: -1 none, 0 the outer, 1 the inner. */
+    external fun nativeCameraWanted(): Int
+    /** A YUV 4:2:0 picture for DSi camera [which]; [rotation] (clockwise degrees) turns it upright. Any thread. */
+    external fun nativeCameraFrame(which: Int, y: java.nio.ByteBuffer, u: java.nio.ByteBuffer, v: java.nio.ByteBuffer, width: Int, height: Int,
+                                   yRowStride: Int, uvRowStride: Int, uvPixelStride: Int, rotation: Int)
     external fun nativeSetFastForward(on: Boolean)
     external fun nativeSetFastForwardSpeed(multiplier: Int)
     external fun nativeSetFrameskip(frames: Int)
