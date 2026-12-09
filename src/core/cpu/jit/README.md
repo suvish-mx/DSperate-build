@@ -73,13 +73,57 @@ CPSR stays in memory. Because every block agrees on this, linked blocks
 reconcile nothing.
 
 **Blocks** are straight-line runs ending at the first branch (or 64
-instructions), laid out as a *hot* section (the fast paths, in guest order)
-followed by a *cold* section (everything reached only on a rare condition:
+instructions), emitted as a *hot* section (the fast paths, in guest order)
+and a *cold* section (everything reached only on a rare condition:
 budget exhausted, page-table miss, block-transfer fallback). The cold code is
-written to a side buffer during translation and spliced in after the hot
-code; cross-section branches and cold `bl`s to the stubs are fixups resolved
-at the splice. The hot section runs 9–10 host words per guest instruction
-(SM64DS: 36.8 bytes; the cold third is never fetched).
+written to a side buffer during translation; cross-section branches and cold
+`bl`s to the stubs are fixups resolved when it is placed. The hot section runs
+9–10 host words per guest instruction (SM64DS: 36.8 bytes).
+
+**The two sections are kept apart.** The arena past the stubs is handed out in
+32 KB *stretches*. Hot sections fill a stretch upward from its start, end to
+end, and cold sections fill it downward from its end, so the code a game runs
+is packed by the cache line and the cold code (over half of what is emitted:
+GS:DD 1011 KiB hot to 1322 cold) shares no line with it. 32 KB is what an A64
+`tbz` reaches, so every hot/cold branch still needs no veneer. A stretch with
+under 2 KB left is closed; a block that does not fit in what is left is
+translated again in a new one (about 6 % of the arena stays unused at stretch
+ends). The idea is arqGBA's `jit-layout.h`; the layout here is its own.
+
+Measured on the RK3566 against the old layout (cold section straight after
+each block's hot one, blocks 16-byte aligned), one binary with a run-time
+switch, CPU raster, real launch flags, four rounds in rotated order, mean
+emulation ms a frame (2026-12-04):
+
+| | in line | apart | apart, end to end |
+|---|---|---|---|
+| GS:DD | 10.16 | 9.99 (−1.7 %) | −0.5 % more |
+| Spirit Tracks | 11.89 | 11.65 (−2.0 %) | −1.1 % more |
+| NSMB | 12.26 | 12.11 (−1.2 %) | −0.2 % more |
+| Mario Kart DS | 8.84 | 8.51 (−3.8 %) | −0.8 % more |
+
+("End to end": hot sections at 4-byte instead of 16-byte alignment, measured
+as its own A/B on top of the split.) On the Miyoo A30 (Cortex-A7) the split
+alone is 0.4–2.2 % over five scenes. Frame hashes are unchanged.
+
+**A full arena is reclaimed by the stretch, not reset.** When the arena (64 MB)
+or the block table (~122 k records) fills, `reclaim()` empties the sixteenth of
+the stretches that hold the fewest live blocks and `translate()` fills them
+again; nothing else is touched. Each stretch lists its blocks, its fastmem
+sites and the links other blocks have into it (`jit_h_link` records the site
+and the `bl link` word it overwrote), so those links are put back before the
+code they jump to goes. What is in such stretches is mostly dead already: code
+the game wrote over or unmapped, and parked translations nothing revived. A
+whole reset remains for a state load, a console reset and the DSi's boot
+hand-over, where memory itself changed. Neither limit is near in ordinary play
+(Pokemon White: 20 k blocks and 4.4 MB after its first 47 s, about 1000 blocks
+more every 23 s walking around), so this is for long sessions and games that
+keep rewriting code: before, that was every translation dropped at once and
+the working set translated again in the frames after. `DS_JIT_ARENA_KB` and
+`DS_JIT_MAX_BLOCKS` shrink the limits to exercise it: with 768 KB or 3000
+blocks GS:DD, NSMB, Pokemon White and Mario Kart DS run thousands of passes
+in 900 frames with frame hashes equal to the full arena's, strict mode
+included (2026-12-04).
 
 **Stubs take literal arguments.** A block reaches a stub with `bl`; the stub
 reads its operands from the words after the `bl` through x30 and skips them:
@@ -333,8 +377,9 @@ the last jump target's).
 
 `DS_PERF_MAP=1` writes `/tmp/perf-<pid>.map` as blocks are translated, so
 `perf` resolves JIT samples to `jit9_<pc>` / `jit7_<pc>` (a `t` suffix marks
-Thumb) instead of one anonymous mapping. The arena is reused after a flush,
-so an address can appear more than once; perf takes the last entry.
+Thumb, and `_cold` a block's cold section) instead of one anonymous mapping.
+The arena is reused after a flush or a reclaim, so an address can appear more
+than once; perf takes the last entry.
 The permanent stubs are named too (`jit_stub_<name>`, per-CPU ones
 `jit_stub9_`/`jit_stub7_`: dispatch, link, fallback, branch_indirect…), so
 dispatch and call overhead shows up under its own names rather than as bare

@@ -226,6 +226,9 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
 # games = /path/to/games        # the library the loader card lists on a firmware boot (.nds and .zip,
                                 # one level; DSiWare .nds/.dsi/.srl/.cia too, zipped or not, marked
                                 # [DSi]). Unset, the picker says so.
+# games_extra = /path/to/games  # a second folder listed with the first while it is there, such as a
+                                # removable card's (its NDS subfolder too). The list is read again
+                                # each time it comes up.
 # dsi_photos = /path/to/folder  # pictures the DSi's cameras can be shown (JPEG, PNG, BMP; one level).
                                 # [emu] dsi_camera_image names one; DS OPTIONS in the menu picks it
 # dsi_games = /path/to/folder   # the DSi games folder (e.g. a frontend's own DSiWare folder): where
@@ -264,6 +267,12 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
 # title = Game Menu             # first banner line
 # subtitle = Dariragan! Dagozuban!   # second line; empty for one line
 # card = true                   # false boots the firmware with the slot empty
+# console = off                 # off | ds | dsi. off: a launcher (a CFW's frontend) decides where to
+                                # go; a start with no game named boots the DS menu. ds | dsi: DSperate
+                                # is the frontend: the pause menu gains POWER CYCLE (back to the menu
+                                # the session started from) and SWAP TO DS / SWAP TO DSi (which sets
+                                # this key), and a start with no game named boots that console's menu.
+                                # dsi needs the DSi BIOS pair and paths.dsi_nand, else the DS menu boots
 
 [video]
 # scale = 2                     # window size, in DS pixels
@@ -322,12 +331,13 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
                                 # a texel step can land a pixel early or late against the hardware;
                                 # the CPU raster stays the exact reference, and the fallback where
                                 # there is no GPU driver. aa above for its anti-aliasing
-# gpu3d_scale = 1               # the most the GPU raster draws its 3D at: 1, 2 or 4 times the DS's. The 2D layers
-                                # stay at the DS's and are merged with the finer 3D image on the way
-                                # to the panel; the game itself (display capture) gets a 1x copy.
-                                # Needs gpu3d on the Vulkan raster with gpu_present, nearest scaling
-                                # and colour = off; anywhere else, and where a view is smaller than
-                                # the scale asked for, the raster stays at what can be shown
+# gpu3d_scale = 1               # the most the GPU raster draws its 3D at: 1 to 4 times the DS's, by
+                                # halves (1, 1.5, 2, 2.5, 3, 3.5, 4). The 2D layers stay at the DS's
+                                # and are merged with the finer 3D image on the way to the panel; the
+                                # game itself (display capture) gets a 1x copy. Needs gpu3d on the
+                                # Vulkan raster with gpu_present; anywhere else the raster stays at 1x.
+                                # Where a view is smaller than the scale asked for, the raster draws
+                                # at the half step at or above the view's (a 640x480 view: 2.5)
 # colour = off                  # colour correction: another screen's colours, on every route to the
                                 # panel. off | nds (the DS Phat, as ROCKNIX's lcd1x-nds-color) |
                                 # nds_lite (the DS Lite: brighter, a lighter channel bleed). With the
@@ -352,6 +362,13 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
 [audio]
 # enabled = true
 # volume = 100                  # 0..100
+# console_volume = 20           # the console's volume, 0-31 (a DSi's 32 steps, 1.25 dB apart; 0 is
+                                # silent), under OSperate's supervisor, where the handheld's volume
+                                # keys are the console's: on a DSi they press its own, on a DS they
+                                # walk the same steps. Kept as the keys leave it
+# jack = auto                   # the headphone jack moves the sound between the ALSA PCMs "speaker" and
+                                # "headphones" (SDL's ALSA driver), reopening the device: auto under
+                                # OSperate's supervisor, which defines them; on; off
 # driver = pipewire             # SDL audio backend tried first (pipewire, alsa, pulseaudio...); empty =
                                 # SDL's choice; SDL_AUDIODRIVER overrides
 # native_rate = true            # open the device at its own rate and resample here (false: 32768 Hz,
@@ -369,7 +386,7 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
                                 # analog smoothing is undocumented and not modelled. false: linear resampling
 # mic = true                    # open the microphone
 # mic_dev = plughw:0,0          # ALSA capture device
-# mic_gain = 0.75               # microphone level, after the DC offset is removed
+# mic_gain = 0.5                # microphone level, after the DC offset is removed
 # mic_gate = 5                  # noise gate: a frame quieter than this many times the quietest level
                                 # heard is sent as silence; 0 = off. Only for games that listen through
                                 # the DS touchscreen controller (blowing, shouting): a DSi recording
@@ -378,13 +395,19 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
 [cart]
 # cache_mb = 2048               # unpacked zipped games kept per directory, in MB; the least recently
                                 # launched go first when a new one would not fit. 0 = keep all
-# cache = keep                  # keep: unpacked games stay for the next launch | session: deleted at
-                                # exit, for a card with no room to spare
+# cache = keep                  # keep: unpacked games stay for the next launch | off: nothing is
+                                # written; a zipped game is unpacked into memory, or, when that would
+                                # leave less than 256 MB free, into the cache and deleted when the game
+                                # closes ("session" is the old name for off). A zip that stores its
+                                # game uncompressed is read in place either way
 # preload = auto                # auto | true | false: read the whole ROM into memory when it loads
                                 # (pages stay reclaimable) instead of as the game touches it. auto does
                                 # it for a ROM on a network share (NFS, SMB, sshfs and other FUSE
                                 # mounts) that fits with 128 MB to spare, where a page read mid-frame
                                 # is a round trip and shows as a hitch; local storage stays demand-paged
+# read_ahead = true             # read the parts of the ROM the game read in earlier runs (kept in
+                                # paths.cache/rom_reads, at most 96 MB) at launch, behind the game's
+                                # own reads, so a scene change does not wait on the card
 
 [slot2]                         # the GBA slot. A DSi has none: DSiWare and --dsi-mode leave it empty
 # ask = true                    # before a game that reads GBA games starts (Pal Park, Advance Wars'
@@ -461,12 +484,34 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
                                 # SIGTERM, not SIGKILL. Resume with autoload below (or --load-state
                                 # <that path>); the slot never shows in the menu. Skipped during a
                                 # replay or recording
+# host_battery = true           # the console's battery follows the host's own: the DSi Menu's
+                                # battery icon and its charging plug, a DSi game's low-battery
+                                # warning, a DS game's low-battery flag. false, on a host without a
+                                # battery, and during a recording or replay: full, on the charger
+# host_backlight = auto         # the panels' backlights follow the console's: its brightness
+                                # level, and each screen it switches off (a game's dark screen,
+                                # sleep). auto: only under OSperate's supervisor, where nothing else
+                                # runs them | on | off (the system's brightness left alone)
+# host_leds = auto              # the power LED is the console's: green, red and blinking once the
+                                # console reads its battery as low (below about 30%), steady red while
+                                # the handheld sleeps. The charge LED is the system's. auto: only under
+                                # OSperate's supervisor, where nothing else runs them | on | off
+# rtc_offset = 0                # seconds the console's clock runs ahead of this machine's (behind if
+                                # negative): where its own clock settings left it, kept as they are
+                                # changed (the DS menu's, a DSi's System Settings). Not under a replay
+# rtc_system_clock = auto       # a clock set on the console sets this machine's own clock and its
+                                # hardware RTC instead (/dev/rtc0, needs root), rtc_offset staying 0.
+                                # auto: only under OSperate's supervisor, where the console's
+                                # settings are the handheld's clock | true | false
+# brightness = 4                # the backlight level, 1-5 (the DSi's five), with host_backlight
+                                # running them. The DSi Menu's brightness button sets it too, and
+                                # it sets the DSi's own level
 # dsi_nand_shortcuts = false    # a <title>.dspr.nds file in paths.dsi_games (else paths.games) for
                                 # each DSiWare title on paths.dsi_nand, named in plain ASCII (a FAT
                                 # card may take nothing else): opening one starts the title straight from the NAND
                                 # (its saves and settings), skipping the DSi Menu and its slow load.
                                 # Kept up to date at every start; false removes every .dspr.nds there
-# dsi_enhanced = false          # EXPERIMENTAL. true: a DSi-enhanced game card (one that runs on both
+# dsi_enhanced = false          # true: a DSi-enhanced game card (one that runs on both
                                 # consoles) runs as a DSi, booted straight from the card. Needs the
                                 # DSi BIOS pair, and costs frame time: the DSi's CPU is twice as fast.
                                 # false: it runs as the DS game it also is. Best set in a game's own
@@ -509,6 +554,11 @@ R"(# DSperate settings. Command-line flags override this file. Two files next
 # ff_speed = 0                  # fast forward runs at least this many times real time (a floor,
                                 # not a multiple of the limiter); 0 = unlimited whatever the limiter says
 # ff_skip = 3                   # while fast-forwarding, present one frame in ff_skip+1
+# boot_fast = off               # a console's own menu boot (no game named) fast-forwards, silent,
+                                # through its logo until a button or the touch screen is pressed or
+                                # the picture has been nearly still for two seconds of console time
+                                # (the menu, or Health and Safety, waiting) | on | auto: only under
+                                # OSperate's supervisor
 # frameskip = 0                 # skip drawing up to N frames in a row (0 = off). The game runs
                                 # exactly as usual, only the drawing is skipped. A frame the game
                                 # display-captures is always drawn: it reads those pixels back

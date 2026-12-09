@@ -2927,7 +2927,7 @@ void Renderer3D::gpu_dump(const Gpu3D& gx, const Polygon* const* polys, u32 npol
   if (nsprite) gpu_sprite_mesh(gp.data(), static_cast<u32>(gp.size()), gv.data());
   GpuDumpHeader h;
   h.npoly = static_cast<u32>(gp.size()); h.nvert = static_cast<u32>(gv.size()); h.ntexels = static_cast<u32>(tex.size()); h.frame = nds_.frame_count;
-  h.f.npoly = h.npoly; h.f.scale = 1; h.f.dispcnt = dispcnt_; h.f.alpha_ref = rs_->alpha_ref;
+  h.f.npoly = h.npoly; h.f.scale2 = 2; h.f.dispcnt = dispcnt_; h.f.alpha_ref = rs_->alpha_ref;
   h.f.first_ordered = first_ordered;
   for (u32 i = 0; i < npoly; ++i) if (!polys[i]->degenerate) { if (polys[i]->wbuffer) h.f.flags |= DS_FF_WBUFFER; break; }
   {
@@ -3003,19 +3003,19 @@ void Renderer3D::render(const Gpu3D& gx) {
   // last picture (the caller rebuilds the list from the stream and renders again).
   if (gx.render_stream()) {
     lean_retired_.reset();
-    if (gpu_on_ && lean_ && (lean_aa_ != aa_ || lean_scale_ != gpu_scale_)) gpu_rebuild();
+    if (gpu_on_ && lean_ && (lean_aa_ != aa_ || lean_scale2_ != gpu_scale2_)) gpu_rebuild();
     if (!geom_ready()) { geom_refused_ = true; geom_drawn_ = false; return; }
     // The vertex stage on the submit thread. The same stream and registers as the frame drawn last and the
     // same decodes of its textures: that picture stands.
     bool same_tex = false;
     if (!gpu_stream_post(&same_tex)) { geom_refused_ = true; geom_drawn_ = false; return; }
-    if (same_tex && gx.render_identical() && geom_drawn_ && gpu_frame_ && aa_ == aa_rendered_) { prof::add(prof::C_R3D_FRAMES_KEPT, 1); return; }
+    if (same_tex && gx.render_identical() && geom_drawn_ && gpu_frame_ && aa_ == aa_rendered_) { prof::add(prof::C_R3D_FRAMES_KEPT, 1); tl::ev("J_kept", gpu_gen_ - gpu_gen_base_, nds_.frame_count); return; }
     rendered_once_ = true; aa_rendered_ = aa_;
     {
       GpuJob* j = gpu_job_.get();
       { std::lock_guard<std::mutex> lk(j->m); j->cpu = true; j->bank = gx.stream_bank(); j->frame = nds_.frame_count; j->pending = true; ++j->posted; }
       j->cv.notify_all();
-      tl::ev("J_post");
+      tl::ev("J_post", gpu_gen_ + 1 - gpu_gen_base_, nds_.frame_count);
     }
     gpu_frame_ = true; ++gpu_gen_; pending_bands_ = 0; geom_drawn_ = true;
     return;
@@ -3078,7 +3078,7 @@ void Renderer3D::render(const Gpu3D& gx) {
   }
   if (gpu_dump_path_ && nds_.frame_count >= gpu_dump_frame_) gpu_dump(gx, polys, npoly);   // the first frame rendered at or after the one asked for (identical lists are skipped above)
   lean_retired_.reset();
-  if (gpu_on_ && lean_ && (lean_aa_ != aa_ || lean_scale_ != gpu_scale_)) gpu_rebuild();
+  if (gpu_on_ && lean_ && (lean_aa_ != aa_ || lean_scale2_ != gpu_scale2_)) gpu_rebuild();
   // The texel arena filled (it is append-only: a game that rewrites its textures gets there in time) and was
   // started over: the frame is laid out again from empty, as the stream path does, and goes to the CPU only if it
   // overflows the arena alone.
@@ -3280,15 +3280,15 @@ void Renderer3D::set_aa(bool on) {
 void Renderer3D::gpu_rebuild() {
   sync_all(); gpu_job_wait(); lean_->wait_all();
   std::string why;
-  std::unique_ptr<Raster3D> fresh = Raster3D::create(aa_, gpu_scale_, &why);
-  if ((!fresh || !fresh->ready()) && gpu_scale_ > 1) { std::fprintf(stderr, "gpu3d: no raster at %ux (%s), drawing at 1x\n", gpu_scale_, why.c_str()); gpu_scale_ = 1; fresh = Raster3D::create(aa_, 1, &why); }
+  std::unique_ptr<Raster3D> fresh = Raster3D::create(aa_, gpu_scale2_, &why);
+  if ((!fresh || !fresh->ready()) && gpu_scale2_ > 2) { std::fprintf(stderr, "gpu3d: no raster at %.1fx (%s), drawing at 1x\n", gpu_scale2_ * 0.5, why.c_str()); gpu_scale2_ = 2; fresh = Raster3D::create(aa_, 2, &why); }
   lean_retired_ = std::move(lean_);
   if (!fresh || !fresh->ready()) {
     std::fprintf(stderr, "gpu3d: rebuild for AA %s failed (%s), drawing on the CPU\n", aa_ ? "on" : "off", why.c_str());
     gpu_on_ = false;
     return;
   }
-  lean_ = std::move(fresh); lean_aa_ = aa_; lean_scale_ = gpu_scale_;
+  lean_ = std::move(fresh); lean_aa_ = aa_; lean_scale2_ = gpu_scale2_;
   gpu_resident_.clear(); gpu_arena_top_ = 0; gpu_gen_base_ = gpu_gen_;   // frame numbers go on: one from before the rebuild never names a frame of the new raster
 }
 
@@ -3296,7 +3296,7 @@ void Renderer3D::gpu_pin(u64 a, u64 b) {
   if (!gpu_on_ || !lean_) return;
   lean_->pin(a > gpu_gen_base_ ? a - gpu_gen_base_ : 0, b > gpu_gen_base_ ? b - gpu_gen_base_ : 0);
 }
-u32 Renderer3D::gpu_scale() const { return gpu_on_ && lean_ && lean_->has_layers() ? lean_->scale() : 1; }
+u32 Renderer3D::gpu_scale2() const { return gpu_on_ && lean_ && lean_->has_layers() ? lean_->scale2() : 2; }
 bool Renderer3D::gpu_layers() const { return gpu_on_ && lean_ && lean_->has_layers(); }
 bool Renderer3D::gpu_layer(u64 gen, Layer3D* out) {
   if (!gpu_on_ || !lean_ || gen <= gpu_gen_base_) return false;
@@ -3304,7 +3304,7 @@ bool Renderer3D::gpu_layer(u64 gen, Layer3D* out) {
     std::lock_guard<std::mutex> lk(j->m);
     if (j->pending) {   // which image, and whether an older frame's outlives this submit, is known when the job is done
       *out = Layer3D{};
-      out->scale = lean_->scale(); out->gen = gen - gpu_gen_base_; out->later = this; out->job = j->posted; out->from = lean_.get();
+      out->scale2 = lean_->scale2(); out->gen = gen - gpu_gen_base_; out->later = this; out->job = j->posted; out->from = lean_.get();
       return true;
     }
   }
@@ -3312,7 +3312,7 @@ bool Renderer3D::gpu_layer(u64 gen, Layer3D* out) {
   return lean_->layer(gen - gpu_gen_base_, out);
 }
 
-void* Renderer3D::gpu_layer_buffer(u64 gen, u32* scale) {
+void* Renderer3D::gpu_layer_buffer(u64 gen, u32* scale2) {
   if (!gpu_on_ || !lean_ || gen <= gpu_gen_base_) return nullptr;
   gpu_job_wait();
   for (u64 g = gen - gpu_gen_base_; g + 1 >= gen - gpu_gen_base_ && g >= 1; --g) {
@@ -3321,7 +3321,7 @@ void* Renderer3D::gpu_layer_buffer(u64 gen, u32* scale) {
     void* b = lean_->layer_buffer(g);
     if (!b) return nullptr;
     lean_->layer_wait(g);
-    *scale = l.scale;
+    *scale2 = l.scale2;
     return b;
   }
   return nullptr;
@@ -3336,9 +3336,9 @@ bool Renderer3D::set_gpu(bool on, std::string* why) {
   if (gpu_on_) return true;
   std::string reason;
   if (!lean_) {
-    lean_ = Raster3D::create(aa_, gpu_scale_, &reason);
-    if ((!lean_ || !lean_->ready()) && gpu_scale_ > 1) { std::fprintf(stderr, "gpu3d: no raster at %ux (%s), drawing at 1x\n", gpu_scale_, reason.c_str()); gpu_scale_ = 1; lean_ = Raster3D::create(aa_, 1, &reason); }
-    lean_aa_ = aa_; lean_scale_ = gpu_scale_;
+    lean_ = Raster3D::create(aa_, gpu_scale2_, &reason);
+    if ((!lean_ || !lean_->ready()) && gpu_scale2_ > 2) { std::fprintf(stderr, "gpu3d: no raster at %.1fx (%s), drawing at 1x\n", gpu_scale2_ * 0.5, reason.c_str()); gpu_scale2_ = 2; lean_ = Raster3D::create(aa_, 2, &reason); }
+    lean_aa_ = aa_; lean_scale2_ = gpu_scale2_;
   }
   if (!lean_ || !lean_->ready()) { lean_.reset(); if (why) *why = reason; return false; }
   lean_->wait_all(); gpu_resident_.clear(); gpu_arena_top_ = 0;
@@ -3363,8 +3363,8 @@ struct GpuTrace {
   void tick(Raster3D& lean) {
     if (++frames < window) return;
     const Raster3D::Stats st = lean.stats(true);
-    std::fprintf(stderr, "gpu3d trace: build %.2f ms/frame, submit %.2f (slot wait %.2f, prep %.2f, record %.2f, queue %.2f), compositor wait %.2f (max %.2f), waits %u/%u, refused %u; newest %u lagged %u stalled %u nolag %u, late records %u; gpu %.2f ms (%u timed); latency %.2f ms (%u exact); read gap %.2f ms; %.0f draws/frame; %u W-buffered\n",
-                 build_ms / frames, submit_ms / frames, st.slot_wait_ms / frames, st.prep_ms / frames, st.record_ms / frames, st.queue_ms / frames, wait_ms / frames, wait_max, waited, window, refused, st.newest, st.lagged, st.stalled, st.nolag, st.rec_late, st.timed ? st.gpu_ms / st.timed : 0.0, st.timed, st.lat_n ? st.lat_ms / st.lat_n : 0.0, st.lat_n, st.gap_n ? st.gap_ms / st.gap_n : 0.0, static_cast<double>(draws) / frames, st.wbuf);
+    std::fprintf(stderr, "gpu3d trace: build %.2f ms/frame, submit %.2f (slot wait %.2f, prep %.2f, record %.2f, queue %.2f), compositor wait %.2f (max %.2f), waits %u/%u, refused %u; newest %u lagged %u stalled %u nolag %u, late records %u, reused %u; gpu %.2f ms (%u timed); latency %.2f ms (%u exact); read gap %.2f ms; %.0f draws/frame; %u W-buffered\n",
+                 build_ms / frames, submit_ms / frames, st.slot_wait_ms / frames, st.prep_ms / frames, st.record_ms / frames, st.queue_ms / frames, wait_ms / frames, wait_max, waited, window, refused, st.newest, st.lagged, st.stalled, st.nolag, st.rec_late, st.reused, st.timed ? st.gpu_ms / st.timed : 0.0, st.timed, st.lat_n ? st.lat_ms / st.lat_n : 0.0, st.lat_n, st.gap_n ? st.gap_ms / st.gap_n : 0.0, static_cast<double>(draws) / frames, st.wbuf);
     if (st.timed && (st.stage_ms[0] + st.stage_ms[1] + st.stage_ms[2] + st.stage_ms[3]) > 0.0)   // DS_VK_TIMING=2
       std::fprintf(stderr, "gpu3d stages (ms/frame, worst): before the pass %.2f (%.2f), main pass %.2f (%.2f), edge mark %.2f (%.2f), down+copy %.2f (%.2f)\n",
                    st.stage_ms[0] / st.timed, st.stage_max[0], st.stage_ms[1] / st.timed, st.stage_max[1], st.stage_ms[2] / st.timed, st.stage_max[2], st.stage_ms[3] / st.timed, st.stage_max[3]);
@@ -3533,7 +3533,7 @@ bool Renderer3D::gpu_submit(const Gpu3D& gx, const Polygon* const* polys, u32 np
   for (u32 i = 0; i < rs_->edge.size() && i < 8; ++i) ps->edge[i] = rs_->edge[i];
   for (u32 i = 0; i < rs_->toon.size() && i < 32; ++i) ps->toon[i] = rs_->toon[i];
   GpuFrame f{};
-  f.npoly = np; f.scale = 1; f.dispcnt = poly_dump() ? dispcnt_ & ~0xA0u : dispcnt_; f.alpha_ref = rs_->alpha_ref;
+  f.npoly = np; f.scale2 = 2; f.dispcnt = poly_dump() ? dispcnt_ & ~0xA0u : dispcnt_; f.alpha_ref = rs_->alpha_ref;
   f.first_ordered = first_ordered;
   for (u32 i = 0; i < npoly; ++i) if (!polys[i]->degenerate) { if (polys[i]->wbuffer) f.flags |= DS_FF_WBUFFER; break; }
   if (lean_->msaa()) f.flags2 |= DS_FF2_MSAA;
@@ -3622,9 +3622,9 @@ bool Renderer3D::gpu_stream_job(u32 bank, u64 frame) {
   return ok;
 }
 
-const u32* Renderer3D::gpu_fine(const FrameRef& f, u32* scale) const {
+const u32* Renderer3D::gpu_fine(const FrameRef& f, u32* scale2) const {
   if (!f.gpu || !f.out || !lean_) return nullptr;
-  if (scale) *scale = lean_->scale();
+  if (scale2) *scale2 = lean_->scale2();
   return lean_->fine_for(f.out);
 }
 
@@ -3632,15 +3632,18 @@ const u32* Renderer3D::gpu_fine(const FrameRef& f, u32* scale) const {
 // independent, so the compositor can read the top while the bottom still
 // draws. Reads nothing render() changes (the ref carries the cut/generation),
 // so it can run on the compositor thread while emulation dispatches the next frame.
-void Renderer3D::sync_line(const FrameRef& f, s32 y) {
+void Renderer3D::sync_line(const FrameRef& f, s32 y, int why) {
   if (f.gpu) {
     if (!f.out) {
+      const u64 tl_g = f.gpu_gen > gpu_gen_base_ ? f.gpu_gen - gpu_gen_base_ : 1;
+      tl::ev("N_ask", tl_g, f.allow_lag, static_cast<unsigned>(why));
       const double t0 = g_gpu_trace.on ? now_ms() : 0;
       // The frame before this one serves under the lag rule while the job
       // thread is still recording this one, with no wait on it.
       f.out = lean_ ? lean_->frame_ready(f.gpu_gen > gpu_gen_base_ ? f.gpu_gen - gpu_gen_base_ : 1, f.allow_lag) : nullptr;
       if (!f.out) { gpu_job_wait(); f.out = lean_ ? lean_->frame_ready(f.gpu_gen > gpu_gen_base_ ? f.gpu_gen - gpu_gen_base_ : 1, f.allow_lag) : nullptr; }
       if (!f.out) f.out = out_[display_].data();   // a Lean with no frame yet: a stale picture, not a null read
+      tl::ev("N_got", tl_g, f.allow_lag, static_cast<unsigned>(why));
       if (g_gpu_trace.on) { const double w = now_ms() - t0; g_gpu_trace.wait_ms += w; g_gpu_trace.wait_max = std::max(g_gpu_trace.wait_max, w); if (w > 0.2) ++g_gpu_trace.waited; }
     }
     return;

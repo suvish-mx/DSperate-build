@@ -93,6 +93,28 @@ struct CheevosHost {
   virtual void set_option(Option, bool on) = 0;
 };
 
+// The host's Wi-Fi, for the page OSperate raises when the console goes looking for a Nintendo Wi-Fi USB
+// Connector (the frontend implements it over the supervisor's wifi-* requests). Scans and joins take
+// seconds and run behind the menu: revision() moves whenever anything below would read differently.
+struct WifiHost {
+  virtual ~WifiHost() = default;
+  struct Network {
+    std::string ssid;       // as the supervisor names it; handed back to join() unchanged
+    std::string name;       // for the screen
+    std::string security;   // open | wpa | wep | sae | eap
+    int signal = 0;         // dBm
+  };
+  enum class State : u8 { Idle, Scanning, Joining };
+  virtual State state() const = 0;
+  virtual u32 revision() const = 0;
+  // One line: connected to what, or how the last scan or join went.
+  virtual std::string status() const = 0;
+  virtual int count() const = 0;
+  virtual Network network(int i) const = 0;
+  virtual void scan() = 0;
+  virtual void join(const Network& n, const std::string& passphrase) = 0;
+};
+
 void dim_framebuffer(u32* px, u32 n);
 // Small centred panel with a title, a second line, and a dim third one: the
 // "unpacking" notice a first launch of a zipped game shows.
@@ -129,9 +151,11 @@ Rect toast_rect(const Canvas& d, const char* header, const char* title, const ch
 class Menu {
 public:
   // What the frontend should do after input(). Save/Load act on slot();
-  // Launch acts on chosen(); Delete acts on doomed_slot(). Reset restarts
+  // Launch acts on chosen(); Delete acts on doomed_slot(). PowerCycle boots
+  // the console's own menu again (DS menu or DSi Menu); Swap boots the other
+  // console's. Reset restarts
   // whatever was booted.
-  enum class Result : u8 { None, Resume, Save, Load, Quit, Launch, Reset, Delete };
+  enum class Result : u8 { None, Resume, Save, Load, Quit, Launch, Reset, Delete, PowerCycle, Swap };
 
   // One game in the picker. `title` is the ROM header's title or the
   // filename; `path` is what gets loaded.
@@ -158,12 +182,21 @@ public:
   // Null when the build has no RetroAchievements support, or it's off; the
   // root row then does not appear.
   void set_cheevos_host(CheevosHost* host) { cheevos_ = host; }
+  // Raised by the frontend as its own modal page, like the game list: the host's Wi-Fi networks, a
+  // keyboard for the passphrase. B leaves (Result::Resume).
+  void set_wifi_host(WifiHost* host) { wifi_ = host; }
+  void open_wifi();
   // Set when a toggle changed something; cleared by the frontend once saved.
   bool cheats_dirty() const { return cheats_dirty_; }
   void clear_cheats_dirty() { cheats_dirty_ = false; }
 
   // Owned by the frontend (built once at boot); the menu only points at it.
   // Null or empty leaves open_games() showing "no games" on the page.
+  // POWER CYCLE where the console's menu can boot; SWAP TO DS / SWAP TO DSi
+  // where the other console's can (swap_to: 0 none, 1 the DS, 2 the DSi).
+  void set_console_rows(bool power_cycle, int swap_to) { power_cycle_ = power_cycle; swap_to_ = swap_to; }
+  // Under OSperate's supervisor QUIT shuts the handheld down, and says so.
+  void set_quit_powers_off(bool on) { quit_powers_off_ = on; }
   void set_games(const std::vector<GameEntry>* games) { games_ = games; }
   // Raised as the launcher's own modal page: not reached from the root menu,
   // and B does not back out (nothing behind it -- the loader cart has faded
@@ -202,7 +235,7 @@ public:
 
   // Root page is a table in menu.cpp (kRoot); this is its length. Panel is
   // sized at draw time from the canvas, no fixed ceiling.
-  static constexpr int kRootRows = 9;
+  static constexpr int kRootRows = 11;
   static constexpr int kSlotRows = 5;   // ten slots as two columns of five
   static constexpr int kAutoSlot = 10;  // the auto state, in a row under both columns
 
@@ -210,7 +243,7 @@ private:
   // A page stack rather than a flat state, so B pops wherever pressed. Games
   // is pushed onto an empty stack, since it has nothing behind it and B does
   // not leave it.
-  enum class Page : u8 { Root, Slot, Cheats, Games, Options, Emulation, VisualFx, Layout, Controls, Analog, DsOptions, TextEdit, Cheevos, CheevosAccount };
+  enum class Page : u8 { Root, Slot, Cheats, Games, Options, Emulation, VisualFx, Layout, Controls, Analog, DsOptions, Cheevos, CheevosAccount, Wifi, Keyboard };
   static constexpr int kMaxDepth = 6;
   Page stack_[kMaxDepth] = {Page::Root};
   int  depth_ = 1;
@@ -270,10 +303,19 @@ private:
   // One row per page, kept while the menu is open so backing out and back in
   // lands where it was left.
   int  opt_row_ = 0;
+  // The Options page's EJECT SD CARD 2 row, there while the page is open if a second card was mounted
+  // when it opened; afterwards it says how the eject went.
+  enum class Card2 : u8 { None, Offer, Ejected, Busy, Failed };
+  Card2 card2_ = Card2::None;
+  int option_rows() const;
   int  set_row_[5] = {};         // Emulation, VisualFx, Layout, DsOptions, Analog
   mutable int set_top_[5] = {};  // written by draw; scroll depends on canvas rows fitted
   bool have_options() const { return host_ != nullptr; }
   bool have_states() const { return !net_session_; }
+  bool power_cycle_ = false;
+  bool quit_powers_off_ = false;
+  int  swap_to_ = 0;
+  std::string root_label(int item) const;   // a table row's text (SWAP names its console)
   // The table a settings page shows, and where its row state lives.
   const Setting* table() const;
   int  table_slot() const;
@@ -296,6 +338,20 @@ private:
   CheevosHost* cheevos_ = nullptr;
   int cheevos_row_ = 0, cheevos_top_ = 0;
   int account_row_ = 0;
+  WifiHost* wifi_ = nullptr;
+  int  wifi_row_ = 0;
+  mutable int wifi_top_ = 0;
+  u32  wifi_rev_ = 0;
+  std::string wifi_note_;          // why A did nothing on the selected network
+  WifiHost::Network wifi_pick_;    // the network the passphrase being typed is for
+  // The keyboard: a grid walked with the pad, three layers (lower case, capitals, symbols).
+  std::string kb_text_;
+  int  kb_row_ = 0, kb_col_ = 0, kb_layer_ = 0;
+  void move_wifi_row(int delta);
+  void draw_wifi(const Canvas& d) const;
+  void draw_keyboard(const Canvas& d) const;
+  Result handle_wifi(u32 presses);
+  Result handle_keyboard(u32 presses);
   void draw_games(const Canvas& d) const;
   void draw_options(const Canvas& d) const;
   void draw_settings(const Canvas& d) const;
@@ -303,20 +359,16 @@ private:
   Result handle_options(u32 presses);
   Result handle_settings(u32 presses);
   Result handle_controls(u32 presses);
-  void draw_text_edit(const Canvas& d) const;
   bool listen_shown_ = false;   // the Controls page last drew the listening prompt
-  Result handle_text_edit(u32 presses);
-  // Character editor for the two free-text [user] fields: no keyboard, so a
-  // character is chosen by cycling (up/down walk the table, shoulders change
-  // table, left/right move along the field).
-  void open_text_edit();
-  // Label kept with the buffer, not looked up at draw time (TextEdit is on
-  // top by then). Destination lets one editor serve Setting and both
-  // CheevosUser/CheevosPassword prompts; CheevosPassword also hides its input.
-  enum class EditDest : u8 { Setting, CheevosUser, CheevosPassword };
-  std::string edit_key_, edit_label_, edit_buf_;
-  int  edit_pos_ = 0, edit_table_ = 0, edit_max_ = 0;
+  // Typed text goes through the keyboard page, whatever it is for: a setting's free text (the two [user]
+  // fields), the RetroAchievements credentials, a Wi-Fi passphrase. The title is kept with the text, not
+  // looked up at draw time (the keyboard is on top by then). CheevosPassword also hides what was typed.
+  enum class EditDest : u8 { Setting, CheevosUser, CheevosPassword, WifiPassphrase };
+  std::string edit_key_, edit_label_;
+  int  edit_max_ = 0;
   EditDest edit_dest_ = EditDest::Setting;
+  void open_keyboard(EditDest dest, const std::string& title, const std::string& text, int max);
+  void open_text_edit();
   void open_credential_edit(EditDest dest);
   std::string pending_user_;   // held between the two prompts; password goes
                                // straight to sign_in, never stored
@@ -335,7 +387,7 @@ private:
   // Scrolling pages share repeat/marquee timing, keyed off "has the
   // selection moved"; this is that selection.
   int  list_row() const;
-  bool list_page() const { return page() == Page::Cheats || page() == Page::Games || settings_page() || controls_page(); }
+  bool list_page() const { return page() == Page::Cheats || page() == Page::Games || page() == Page::Wifi || settings_page() || controls_page(); }
   bool settings_page() const { return page() == Page::Emulation || page() == Page::VisualFx || page() == Page::Layout || page() == Page::DsOptions || page() == Page::Analog; }
   bool controls_page() const { return page() == Page::Controls; }
   void toggle_cheat();

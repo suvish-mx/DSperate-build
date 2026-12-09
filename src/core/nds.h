@@ -77,6 +77,7 @@ struct NDS {
   // be written (cart/zip_cache.h), and a progress callback. Set before load_rom.
   std::string rom_cache_dir;
   u64 rom_cache_max_bytes = 0;                 // 0: no limit
+  bool rom_unzip_in_memory = false;            // cart.cache = off: inflate into RAM when it fits (ZipOpen::in_memory)
   cart::ZipProgress rom_progress = nullptr;
   void* rom_progress_user = nullptr;
   std::atomic<bool>* rom_cancel = nullptr;     // set from another thread to abandon the extraction
@@ -85,6 +86,15 @@ struct NDS {
   void normalise_boot_mode();           // see nds.cpp; called by load_bios
   // Which of the firmware's three Wi-Fi slots holds DSperate's access point, -1 if none.
   int firmware_ap_slot = -1;
+  // An old hacked DS firmware (it predates Nintendo WFC) keeps a copy of the
+  // header's first 0x180 bytes at 0x380 from the end, where its boot code
+  // reads it. That is Wi-Fi slot 3 and the page after: a game that writes
+  // its WFC settings wipes it and the firmware never boots again (on a real
+  // DS as well). Kept here from the dump, empty when the dump has no copy;
+  // put back at every reset and over a loaded override. See nds.cpp.
+  std::vector<u8> fw_boot_copy;
+  bool firmware_has_boot_copy() const { return !fw_boot_copy.empty(); }
+  void restore_firmware_boot_copy();
 
   // Console settings as the firmware holds them (dump's pages, or what
   // `user` built a generated firmware from). Reading gives back what a game

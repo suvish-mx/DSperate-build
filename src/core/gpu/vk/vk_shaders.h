@@ -22,9 +22,12 @@ Spirv shader_lean_frag_early();   // ... without the alpha test (early depth tes
 Spirv shader_lean_frag_opq();     // ... a translucent polygon's alpha-31 pixels only (drawn as opaque)
 Spirv shader_lean_frag_trans();   // ... its other pixels only (the translucent passes)
 Spirv shader_lean_frag_fetch(bool ds_blend);   // a translucent run in one pass, the tile read back (-DDS_ALPHA_SEL=2 -DDS_FETCH=1, or =2: the DS blend)
+Spirv shader_lean_frag_fetch_nd();   // ... the same (DS blend) for polygons that discard nothing: tests before shading (-DDS_NODISCARD=1)
 Spirv shader_lean_resolve(); // ... and the resolve into the 3D layer record
 Spirv shader_lean_resolve_1x();   // ... the same over single-sample attachments (aa off)
 Spirv shader_lean_mark();         // ... edge marking over the finished record (lean_mark.frag)
+Spirv shader_lean_blk();          // ... edge marking by tile: the id each DS pixel's block holds (lean_blk.frag)
+Spirv shader_lean_mark_tile();    // ... and the marking pass's quads, a tile each, dropped where ids do not change (lean_mark_tile.vert)
 Spirv shader_lean_down();         // ... the 1x record of a frame drawn above 1x (lean_down.frag)
 Spirv shader_lean_crack();        // ... the record of any other frame from its scratch image, cracks filled (lean_crack.frag)
 Spirv shader_lean_msdec();        // ... the record of a multisampled frame from the hardware's resolve (lean_msdec.frag)

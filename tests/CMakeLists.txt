@@ -31,7 +31,7 @@ add_executable(test_select select_test.cpp)
 target_link_libraries(test_select PRIVATE dsperate_frontend_video)
 add_test(NAME select COMMAND test_select)
 
-add_executable(test_io io_test.cpp)
+add_executable(test_io io_test.cpp ../src/frontend/sdl/host_battery.cpp ../src/frontend/sdl/power_key.cpp ../src/frontend/sdl/host_backlight.cpp ../src/frontend/sdl/host_leds.cpp ../src/frontend/sdl/volume_keys.cpp ../src/frontend/sdl/headphone_jack.cpp)
 target_link_libraries(test_io PRIVATE dsperate_core)
 add_test(NAME io COMMAND test_io)
 
@@ -119,6 +119,10 @@ add_test(NAME save_file COMMAND test_save_file)
 add_executable(test_mic_queue mic_queue_test.cpp)
 target_link_libraries(test_mic_queue PRIVATE dsperate_core)
 add_test(NAME mic_queue COMMAND test_mic_queue)
+# The microphone's stereo fold: a side with no microphone on it is dropped.
+add_executable(test_mic_channels mic_channels_test.cpp)
+target_link_libraries(test_mic_channels PRIVATE dsperate_core)
+add_test(NAME mic_channels COMMAND test_mic_channels)
 
 # Input, for the menu's way back from a broken binding: the fallback layer and
 # the reachability warning both have to stay silent under the defaults, which
@@ -183,6 +187,9 @@ if(DSPERATE_NET)
   add_executable(test_slirp_driver slirp_driver_test.cpp)
   target_link_libraries(test_slirp_driver PRIVATE dsperate_net)
   add_test(NAME slirp_driver COMMAND test_slirp_driver)
+  add_executable(test_lan_mp lan_mp_test.cpp)
+  target_link_libraries(test_lan_mp PRIVATE dsperate_net)
+  add_test(NAME lan_mp COMMAND test_lan_mp)
 endif()
 
 add_executable(test_nand_fs nand_fs_test.cpp)

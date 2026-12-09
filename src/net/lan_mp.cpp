@@ -10,9 +10,13 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/select.h>
+#include <poll.h>
+#include <cerrno>
+#include <ctime>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <chrono>
+#include <vector>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +33,10 @@ constexpr u32 kLocalhost = 0x0100007F;        // 127.0.0.1 in network order
 constexpr u16 kDiscoveryPort = 7063, kLanPort = 7064;
 enum { Chan_Cmd = 0, Chan_MP = 1 };
 enum : u8 { Cmd_ClientInit = 1, Cmd_PlayerInfo, Cmd_PlayerList, Cmd_PlayerConnect, Cmd_PlayerDisconnect };
+// The horizon's own (lan_mp.h): values shared with the handheld-link-cores build.
+constexpr u8  Cmd_Hello = 0x48;           // "H": the peer speaks the horizon
+constexpr u32 kHelloMagic = 0x504D4248;   // "HBMP"
+constexpr u32 kTypeHorizon = 4;           // an MP-channel promise, sent only to peers that said hello
 
 struct DiscoveryData {          // melonDS's, byte for byte
   u32 magic, version, tick;
@@ -61,7 +69,17 @@ LanMp::LanMp() {
   if (enet_initialize() != 0) { err_ = "enet_initialize failed"; return; }
   inited_ = true;
 }
-void LanMp::set_recv_timeout_ms(int ms) { recv_timeout_ms_ = std::clamp(ms, 5, 250); }
+// ENet drops unreliable packets at random once a peer's packet throttle falls below full scale
+// (enet_protocol_check_outgoing_commands), and lowers the throttle whenever a ping's round trip comes back
+// slower than its recent best. Every MP frame is unreliable, and a console services ENet between bursts of
+// emulation, so one slow frame was enough to cost CMDs, replies and ACKs. With a deceleration of zero the
+// throttle never falls; the command also sets the peer's side, whichever build it runs. After the
+// handheld-link-cores DSperate patch ("lanfix", Squirbie), which found the drops.
+static void no_throttle(ENetPeer* peer) {
+  if (peer) enet_peer_throttle_configure(peer, ENET_PEER_PACKET_THROTTLE_INTERVAL, ENET_PEER_PACKET_THROTTLE_SCALE, 0);
+}
+
+void LanMp::set_recv_timeout_ms(int ms) { recv_timeout_ms_ = std::clamp(ms, 5, 250); stale_ms_ = std::max<u32>(kMinStaleMs, static_cast<u32>(recv_timeout_ms_) + 100); }
 
 LanMp::~LanMp() {
   cancel_join();
@@ -209,11 +227,21 @@ bool LanMp::start_client(const std::string& player_name, const std::string& host
 // step_join(0) every frame and restarting on failure, with no hitch.
 bool LanMp::begin_join(const std::string& player_name, const std::string& hostname) {
   if (!inited_ || active_ || host_) return false;
-  host_ = enet_host_create(nullptr, 16, 2, 0, 0);
-  if (!host_) { err_ = "enet_host_create"; return false; }
   ENetAddress addr;
-  if (enet_address_set_host(&addr, hostname.c_str()) != 0) { err_ = "unknown host " + hostname; enet_host_destroy(host_); host_ = nullptr; return false; }
+  if (enet_address_set_host(&addr, hostname.c_str()) != 0) { err_ = "unknown host " + hostname; return false; }
   addr.port = kLanPort;
+  {
+    // Guests dial each other at the LAN port (the addresses in Cmd_PlayerList), so a guest listens there
+    // as well: with any other port, as before, three consoles never got their guest-to-guest link and the
+    // third heard only the host (Squirbie, "hbmesh"). Not when the host is this machine (a loopback
+    // address): a guest started first would hold the port its host needs. Where the port is taken (a
+    // second instance here) any port does: the host still reaches us, other guests only if we dial them.
+    const bool same_machine = (addr.host & 0xFF) == 127;   // network byte order: the first octet
+    ENetAddress any; any.host = ENET_HOST_ANY; any.port = kLanPort;
+    host_ = same_machine ? nullptr : enet_host_create(&any, 16, 2, 0, 0);
+    if (!host_) { if (!same_machine) LAN_LOG("port %d is taken here: other guests cannot dial this one\n", kLanPort); host_ = enet_host_create(nullptr, 16, 2, 0, 0); }
+  }
+  if (!host_) { err_ = "enet_host_create"; return false; }
   join_peer_ = enet_host_connect(host_, &addr, 2, 0);
   if (!join_peer_) { err_ = "enet_host_connect"; enet_host_destroy(host_); host_ = nullptr; return false; }
   {
@@ -243,7 +271,7 @@ int LanMp::step_join(int wait_ms) {
       if (static_cast<int>(ms_now() - join_start_ms_) < kConnTimeoutMs) return 0;
       break;
     }
-    if (join_state_ == 0 && ev.type == ENET_EVENT_TYPE_CONNECT) { join_state_ = 1; continue; }
+    if (join_state_ == 0 && ev.type == ENET_EVENT_TYPE_CONNECT) { join_state_ = 1; no_throttle(ev.peer); continue; }
     if (join_state_ == 1 && ev.type == ENET_EVENT_TYPE_RECEIVE) {
       const u8* d = ev.packet->data;
       const bool init = ev.channelID == Chan_Cmd && ev.packet->dataLength == 11 && d[0] == Cmd_ClientInit &&
@@ -257,6 +285,7 @@ int LanMp::step_join(int wait_ms) {
       cmd[0] = Cmd_PlayerInfo; put32(cmd + 1, kLanMagic); put32(cmd + 5, kProtocolVersion);
       std::memcpy(cmd + 9, &me_, sizeof(Player));
       enet_peer_send(ev.peer, Chan_Cmd, enet_packet_create(cmd, sizeof cmd, ENET_PACKET_FLAG_RELIABLE));
+      send_hello(ev.peer);
       host_address_ = join_addr_;
       last_host_id_ = -1; last_host_peer_ = nullptr;
       peers_[0] = join_peer_;
@@ -291,6 +320,9 @@ void LanMp::end_session() {
   }
   if (host_) { enet_host_flush(host_); enet_host_destroy(host_); host_ = nullptr; }
   is_host_ = false;
+  // nothing of the horizon carries over to the next session
+  horizon_peers_ = 0; sent_n_ = 0; sent_last_ts_ = 0; granted_ = ~u64{0}; horizon_sent_ = 0; last_cmd_ts_ = 0;
+  recv_n_.fill(0); recv_last_ts_.fill(0); horizon_t_ = 0; horizon_from_ = -1;
 }
 
 void LanMp::host_update_player_list() {
@@ -318,6 +350,7 @@ void LanMp::process_host_event(ENetEvent& ev) {
       num_players_++;
     }
     peers_[id] = ev.peer;
+    no_throttle(ev.peer);
     LAN_LOG("client %d connecting\n", id);
     break;
   }
@@ -327,6 +360,7 @@ void LanMp::process_host_event(ENetEvent& ev) {
     const int id = slot_of(p);
     connected_mask_ &= static_cast<u16>(~(1 << id));
     peers_[id] = nullptr;
+    horizon_forget(id);
     LAN_LOG("client %d left\n", id);
     p->id = 0; p->status = PlayerStatus::None;
     num_players_--;
@@ -350,10 +384,15 @@ void LanMp::process_host_event(ENetEvent& ev) {
       }
       LAN_LOG("client %d is \"%s\"\n", p.id, p.name);
       host_update_player_list();
+      send_hello(ev.peer);
       // catch up a late joiner that missed the power-on connect broadcast
       if (connected_mask_ & (1 << me_.id)) { const u8 c = Cmd_PlayerConnect; enet_peer_send(ev.peer, Chan_Cmd, enet_packet_create(&c, 1, ENET_PACKET_FLAG_RELIABLE)); }
       break;
     }
+    case Cmd_Hello:   // the peer speaks the horizon; it counts only where we do too
+      if (horizon_on_ && ev.packet->dataLength == 9 && get32(d + 1) == kHelloMagic)
+        if (Player* p = static_cast<Player*>(ev.peer->data)) horizon_peers_ |= static_cast<u16>(1u << slot_of(p));
+      break;
     case Cmd_PlayerConnect: if (ev.packet->dataLength == 1) if (Player* p = static_cast<Player*>(ev.peer->data)) { connected_mask_ |= static_cast<u16>(1 << slot_of(p)); LAN_LOG("player %d radio on (mask %04x)\n", slot_of(p), connected_mask_); } break;
     case Cmd_PlayerDisconnect: if (ev.packet->dataLength == 1) if (Player* p = static_cast<Player*>(ev.peer->data)) { connected_mask_ &= static_cast<u16>(~(1 << slot_of(p))); LAN_LOG("player %d radio off (mask %04x)\n", slot_of(p), connected_mask_); } break;
     default: break;
@@ -374,8 +413,11 @@ void LanMp::process_client_event(ENetEvent& ev) {
       if (players_[i].address == ev.peer->address.host) { pid = i; break; }
     }
     if (pid < 0) { enet_peer_disconnect(ev.peer, 0); break; }
+    if (!peers_[pid]) LAN_LOG("linked with guest %d\n", pid);
     peers_[pid] = ev.peer;
     ev.peer->data = &players_[pid];
+    no_throttle(ev.peer);
+    send_hello(ev.peer);   // between guests too: a guest can be the DS parent
     if (connected_mask_ & (1 << me_.id)) { const u8 c = Cmd_PlayerConnect; enet_peer_send(ev.peer, Chan_Cmd, enet_packet_create(&c, 1, ENET_PACKET_FLAG_RELIABLE)); }
     break;
   }
@@ -385,6 +427,7 @@ void LanMp::process_client_event(ENetEvent& ev) {
     const int id = slot_of(p);
     connected_mask_ &= static_cast<u16>(~(1 << id));
     peers_[id] = nullptr;
+    horizon_forget(id);
     { std::lock_guard<std::mutex> l(players_mutex_); p->status = PlayerStatus::Disconnected; }
     break;
   }
@@ -411,6 +454,10 @@ void LanMp::process_client_event(ENetEvent& ev) {
       }
       break;
     }
+    case Cmd_Hello:   // the peer speaks the horizon; it counts only where we do too
+      if (horizon_on_ && ev.packet->dataLength == 9 && get32(d + 1) == kHelloMagic)
+        if (Player* p = static_cast<Player*>(ev.peer->data)) horizon_peers_ |= static_cast<u16>(1u << slot_of(p));
+      break;
     case Cmd_PlayerConnect: if (ev.packet->dataLength == 1) if (Player* p = static_cast<Player*>(ev.peer->data)) { connected_mask_ |= static_cast<u16>(1 << slot_of(p)); LAN_LOG("player %d radio on (mask %04x)\n", slot_of(p), connected_mask_); } break;
     case Cmd_PlayerDisconnect: if (ev.packet->dataLength == 1) if (Player* p = static_cast<Player*>(ev.peer->data)) { connected_mask_ &= static_cast<u16>(~(1 << slot_of(p))); LAN_LOG("player %d radio off (mask %04x)\n", slot_of(p), connected_mask_); } break;
     default: break;
@@ -422,11 +469,11 @@ void LanMp::process_client_event(ENetEvent& ev) {
   }
 }
 
-void LanMp::process_lan(int type) {
+void LanMp::process_lan(int type, int wait_ms) {
   if (!host_) return;
   struct WaitClock {
     LanMp& l; int type; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-    ~WaitClock() { if (type != 2) return; const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); l.wait_count_++; l.wait_total_ms_ += ms; if (ms > l.wait_max_ms_) l.wait_max_ms_ = ms; if (ms >= l.recv_timeout_ms_ - 1) l.wait_timeouts_++; }
+    ~WaitClock() { if (type != 2) return; const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); l.wait_count_++; l.wait_total_ms_ += ms; if (ms > l.wait_max_ms_) l.wait_max_ms_ = ms; }
   } wait_clock{*this, type};
   u32 time_last = ms_now();
   while (!rx_.empty()) {
@@ -434,7 +481,7 @@ void LanMp::process_lan(int type) {
     auto* h = reinterpret_cast<MpPacketHeader*>(pkt->data);
     const u32 packettime = h->magic;   // overwritten with the receive time on arrival
     // Bounds the backlog rather than dropping on real-time lag.
-    if (packettime > time_last || packettime < time_last - STALE_MS) { rx_.pop(); enet_packet_destroy(pkt); continue; }
+    if (packettime > time_last || time_last - packettime > stale_ms_) { stale_drops_++; rx_.pop(); enet_packet_destroy(pkt); continue; }
     if (type == 2) return;
     if (type == 1) {
       if (h->type == 0) return;
@@ -442,9 +489,16 @@ void LanMp::process_lan(int type) {
     }
     break;
   }
-  int timeout = type == 2 ? recv_timeout_ms_ : 0;
+  int timeout = type != 2 ? 0 : wait_ms >= 0 ? wait_ms : recv_timeout_ms_;
   time_last = ms_now();
   ENetEvent ev;
+  // Every MP frame ENet holds is taken, not one a call: while its dispatch queue has frames already read,
+  // enet_host_service hands one back and returns without reading the socket, acknowledging or pinging, so a
+  // console that polled once a frame behind a backlog left ENet standing until the link timed out. Frames
+  // are stamped as they come off, so the stale window still drops what is old. Only the first frame is
+  // waited for. (Squirbie's handheld-link-cores patch, "hbguest2".)
+  constexpr int kDrainMax = 4096;
+  int taken = 0;
   while (enet_host_service(host_, &ev, static_cast<u32>(timeout)) > 0) {
     if (ev.type == ENET_EVENT_TYPE_RECEIVE && ev.channelID == Chan_MP) {
       auto* h = reinterpret_cast<MpPacketHeader*>(ev.packet->data);
@@ -454,16 +508,31 @@ void LanMp::process_lan(int type) {
                         h->sender_id < 16 && h->sender_id != static_cast<u32>(me_.id) &&
                         h->length <= ev.packet->dataLength - sizeof(MpPacketHeader);
       if (!good) { enet_packet_destroy(ev.packet); }
+      else if ((h->type & 0xFFFF) == kTypeHorizon) {   // a promise, not a frame: never queued
+        const bool newer = horizon_on_ && take_horizon(ev.packet->data + sizeof(MpPacketHeader), h->length, h->sender_id);
+        enet_packet_destroy(ev.packet);
+        if (newer && horizon_wake_) { horizon_woke_ = true; return; }
+      }
       else {
+        // What a sender's promise counts: its frames to every console (not replies, which go to the MP host alone).
+        if ((h->type & 0xFFFF) != 2) { recv_n_[h->sender_id]++; recv_last_ts_[h->sender_id] = h->timestamp; }
         h->magic = ms_now();
         ev.packet->userData = ev.peer;
         rx_.push(ev.packet);
-        return;
+        if ((h->type & 0xFFFF) == 1) cmd_rx_tp_ = std::chrono::steady_clock::now();
+        else if ((h->type & 0xFFFF) == 2 && h2r_armed_) {
+          h2r_armed_ = false;
+          const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - cmd_sent_tp_).count();
+          h2r_.n++; h2r_.total_us += us; h2r_.max_us = std::max(h2r_.max_us, us);
+        }
+        if (++taken >= kDrainMax) return;
+        timeout = 0;
+        continue;
       }
     } else {
       if (is_host_) process_host_event(ev); else process_client_event(ev);
     }
-    if (type == 2) {
+    if (type == 2 && !taken) {
       const u32 t = ms_now();
       if (t < time_last) return;
       timeout -= static_cast<int>(t - time_last);
@@ -510,6 +579,93 @@ void LanMp::process() {
   }
 }
 
+// ---- the pause between slices (lan_mp.h; after Squirbie's handheld-link-cores patch, "hbmp") ----
+bool LanMp::host_frame_queued() const {
+  if (!active_ || rx_.empty()) return false;
+  const u32 kind = reinterpret_cast<const MpPacketHeader*>(rx_.front()->data)->type & 0xFFFF;
+  return kind == 1 || kind == 3;   // CMD or ACK: only an MP client receives these
+}
+
+bool LanMp::idle_wait(double ms) {
+  using clock = std::chrono::steady_clock;
+  const auto until = clock::now() + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double, std::milli>(ms > 0 ? ms : 0));
+  // Not in a session (a join still in flight has an ENet host, and its events are step_join's): a plain sleep.
+  if (!host_ || !active_) { std::this_thread::sleep_until(until); return false; }
+  for (int n = 0;; ++n) {
+    process_lan(0);   // ENet's own traffic and every MP frame that has come, stamped as process() does
+    if (host_frame_queued()) return true;
+    const auto now = clock::now();
+    if (now >= until) return false;
+    if (n >= 64) { std::this_thread::sleep_until(until); return false; }   // a flood of other traffic: sleep it out
+    const long long left = std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count();
+    timespec ts{static_cast<time_t>(left / 1000000000LL), static_cast<long>(left % 1000000000LL)};
+    pollfd p{static_cast<int>(host_->socket), POLLIN, 0};
+    if (::ppoll(&p, 1, &ts, nullptr) < 0 && errno != EINTR) { std::this_thread::sleep_until(until); return false; }
+  }
+}
+
+// ---- the horizon (lan_mp.h) ----
+void LanMp::send_hello(ENetPeer* peer) {
+  if (!horizon_on_ || !peer) return;
+  u8 cmd[9];
+  cmd[0] = Cmd_Hello; put32(cmd + 1, kHelloMagic); put32(cmd + 5, 1);
+  enet_peer_send(peer, Chan_Cmd, enet_packet_create(cmd, sizeof cmd, ENET_PACKET_FLAG_RELIABLE));
+}
+
+void LanMp::horizon_forget(int slot) {
+  if (slot < 0 || slot >= 16) return;
+  horizon_peers_ &= static_cast<u16>(~(1u << slot));
+  recv_n_[slot] = 0; recv_last_ts_[slot] = 0;
+  if (horizon_from_ == slot) { horizon_from_ = -1; horizon_t_ = 0; }
+}
+
+void LanMp::send_horizon(u64 t) {
+  if (!horizon_on_ || !host_ || !horizon_peers_ || !t) return;
+  // Our last frame still covers the clients (a CMD's reply window: they wait for our ACK; an ACK's
+  // run-ahead), or the last promise is under half a millisecond old: nothing to add.
+  if (granted_ == ~u64{0} || t <= granted_ || t < horizon_sent_ + 500) return;
+  if (!last_cmd_ts_ || t > last_cmd_ts_ + 100000) return;   // no CMD for 100 ms: no client keeps step with us
+  u8 body[24];
+  std::memcpy(body, &t, 8); std::memcpy(body + 8, &sent_n_, 8); std::memcpy(body + 16, &sent_last_ts_, 8);
+  ENetPacket* pkt = enet_packet_create(nullptr, sizeof(MpPacketHeader) + sizeof body, ENET_PACKET_FLAG_UNSEQUENCED);
+  const MpPacketHeader h{kPacketMagic, static_cast<u32>(me_.id), kTypeHorizon, static_cast<u32>(sizeof body), t};
+  std::memcpy(pkt->data, &h, sizeof h);
+  std::memcpy(pkt->data + sizeof h, body, sizeof body);
+  bool sent = false;
+  for (int i = 0; i < 16; ++i) {
+    if (i == me_.id || !peers_[i] || !(horizon_peers_ & (1u << i)) || !(connected_mask_ & (1 << i))) continue;
+    if (enet_peer_send(peers_[i], Chan_MP, pkt) == 0) sent = true;
+  }
+  if (!sent) { enet_packet_destroy(pkt); return; }
+  enet_host_flush(host_);
+  horizon_sent_ = t;
+  hz_tx_++;
+}
+
+// A promise from `sender`: its clock t, the frames it has sent n, the last one's stamp. Kept only when the
+// last frame it sent is the last we got from it: everything before is then in, or lost for good (frames go
+// out in order). Fewer counted here than it sent were lost on the way, or sent before we joined: count as
+// it does.
+bool LanMp::take_horizon(const u8* b, u32 len, u32 sender) {
+  if (len < 24 || sender >= 16 || !(horizon_peers_ & (1u << sender))) return false;
+  u64 t, n, last;
+  std::memcpy(&t, b, 8); std::memcpy(&n, b + 8, 8); std::memcpy(&last, b + 16, 8);
+  if (recv_last_ts_[sender] != last || recv_n_[sender] > n) return false;   // its frames are still on the way
+  recv_n_[sender] = n;
+  if (horizon_from_ != static_cast<int>(sender)) { horizon_from_ = static_cast<int>(sender); horizon_t_ = 0; }
+  if (t <= horizon_t_) return false;
+  horizon_t_ = t;
+  return true;
+}
+
+u64 LanMp::host_horizon() {
+  if (!horizon_on_ || !host_ || last_host_id_ < 0 || last_host_id_ >= 16 || !(horizon_peers_ & (1u << last_host_id_))) return 0;
+  process_lan(0);   // what has come: a frame is queued (the core takes it first, as without this), a promise is noted
+  if (!rx_.empty() || horizon_from_ != last_host_id_ || !horizon_t_) return 0;
+  hz_use_++;
+  return horizon_t_;
+}
+
 // ---- MpTransport -------------------------------------------------------------
 void LanMp::begin() {
   if (!host_) return;
@@ -533,16 +689,34 @@ int LanMp::send_generic(u32 type, const u8* data, int len, u64 timestamp) {
   MpPacketHeader h{kPacketMagic, static_cast<u32>(me_.id), type, static_cast<u32>(len), timestamp};
   std::memcpy(pkt->data, &h, sizeof h);
   if (len) std::memcpy(pkt->data + sizeof h, data, static_cast<size_t>(len));
+  if ((type & 0xFFFF) != 2) {   // what our promises count, and how far this frame lets a client run
+    const u32 kind = type & 0xFFFF;
+    sent_n_++; sent_last_ts_ = timestamp;
+    granted_ = kind == 1 ? ~u64{0} : kind == 3 && len >= 4 ? timestamp + get32(data) : timestamp;
+    if (kind == 1) last_cmd_ts_ = timestamp;
+  }
   if ((type & 0xFFFF) == 2 && last_host_peer_) enet_peer_send(last_host_peer_, Chan_MP, pkt);
-  else enet_host_broadcast(host_, Chan_MP, pkt);
+  else {
+    // To the consoles whose radio is on, as on the air: one that said its radio is off (or has not said it
+    // is on yet) hears nothing. A host whose guest was booting a Download Play child polled it some 1,700
+    // times a second with nobody listening, and the flood cost the guest its link (Squirbie, "hbguest2").
+    bool sent = false;
+    for (int i = 0; i < 16; ++i) {
+      if (i == me_.id || !peers_[i] || !(connected_mask_ & (1 << i))) continue;
+      if (enet_peer_send(peers_[i], Chan_MP, pkt) == 0) sent = true;
+    }
+    if (!sent) { unsent_++; enet_packet_destroy(pkt); return len; }
+  }
   enet_host_flush(host_);
   return len;
 }
 
 int LanMp::recv_generic(u8* data, bool block, u64* timestamp) {
   if (!host_) return 0;
+  horizon_wake_ = block && horizon_on_; horizon_woke_ = false;   // a newer promise ends a blocking wait too
   process_lan(block ? 2 : 1);
-  if (rx_.empty()) return 0;
+  horizon_wake_ = false;
+  if (rx_.empty()) { if (block && !horizon_woke_) wait_timeouts_++; return 0; }
   ENetPacket* pkt = rx_.front(); rx_.pop();
   auto* h = reinterpret_cast<MpPacketHeader*>(pkt->data);
   u32 len = h->length;
@@ -551,6 +725,7 @@ int LanMp::recv_generic(u8* data, bool block, u64* timestamp) {
     std::memcpy(data, pkt->data + sizeof(MpPacketHeader), len);
     if (h->type == 1) { last_host_id_ = static_cast<int>(h->sender_id); last_host_peer_ = static_cast<ENetPeer*>(pkt->userData); }
   }
+  if (h->type == 1) { cmd_take_tp_ = cmd_rx_tp_; cmd_pending_ = true; }
   if (timestamp) *timestamp = h->timestamp;
   enet_packet_destroy(pkt);
   return static_cast<int>(len);
@@ -567,9 +742,17 @@ int LanMp::send_cmd(const u8* data, int len, u64 timestamp) {
     else keep.push(pkt);
   }
   rx_.swap(keep);
+  cmd_sent_tp_ = std::chrono::steady_clock::now(); h2r_armed_ = true;
   return send_generic(1, data, len, timestamp);
 }
-int LanMp::send_reply(const u8* data, int len, u64 timestamp, u16 aid) { return send_generic(2 | (u32(aid) << 16), data, len, timestamp); }
+int LanMp::send_reply(const u8* data, int len, u64 timestamp, u16 aid) {
+  if (cmd_pending_) {
+    cmd_pending_ = false;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - cmd_take_tp_).count();
+    cru_.n++; cru_.total_us += us; cru_.max_us = std::max(cru_.max_us, us);
+  }
+  return send_generic(2 | (u32(aid) << 16), data, len, timestamp);
+}
 int LanMp::send_ack(const u8* data, int len, u64 timestamp) { return send_generic(3, data, len, timestamp); }
 int LanMp::peek_host_packet(u8* data, u64* timestamp) {
   if (!host_) return 0;
@@ -585,6 +768,7 @@ int LanMp::peek_host_packet(u8* data, u64* timestamp) {
     std::memcpy(data, pkt->data + sizeof(MpPacketHeader), len);
     if (h->type == 1) { last_host_id_ = static_cast<int>(h->sender_id); last_host_peer_ = static_cast<ENetPeer*>(pkt->userData); }
   }
+  if (h->type == 1) { cmd_take_tp_ = cmd_rx_tp_; cmd_pending_ = true; }
   if (timestamp) *timestamp = h->timestamp;
   enet_packet_destroy(pkt);
   return static_cast<int>(len);
@@ -595,33 +779,47 @@ int LanMp::recv_host_packet(u8* data, u64* timestamp) {
   return recv_generic(data, true, timestamp);
 }
 
+// One budget of recv_timeout_ms_ for the whole round: a frame that is not a reply awaited does not start the
+// wait again, so a peer that keeps sending anything else cannot hold the emulation thread here. A regular
+// frame that comes during the wait is the core's to take at its own poll, and goes back to the head of the
+// queue; it used to be destroyed. (The round's shape after Squirbie's handheld-link-cores patch, "lanfix".)
 u16 LanMp::recv_replies(u8* packets, u64 timestamp, u16 aidmask) {
   if (!host_) return 0;
   u16 ret = 0;
   u16 seen = static_cast<u16>(1 << me_.id);
   if ((seen & connected_mask_) == connected_mask_) return 0;
-  // Each wait is bounded, and so is their sum: a peer that keeps sending
-  // anything but the replies awaited cannot hold the emulation thread here.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4 * recv_timeout_ms_);
-  for (;;) {
-    if (std::chrono::steady_clock::now() >= deadline) return ret;
-    process_lan(2);
-    if (rx_.empty()) return ret;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<ENetPacket*> keep;
+  bool done = false;
+  for (int spent = 0;; ) {
+    if ((seen & connected_mask_) == connected_mask_) { done = true; break; }   // a peer that left or turned its radio off owes nothing
+    const int left = recv_timeout_ms_ - static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (left <= 0 && ++spent > 32) break;   // past the budget: what has already arrived, no more waiting
+    process_lan(2, std::max(left, 0));
+    if (rx_.empty()) break;
     ENetPacket* pkt = rx_.front(); rx_.pop();
     auto* h = reinterpret_cast<MpPacketHeader*>(pkt->data);
-    const bool good = (h->type & 0xFFFF) == 2 && h->timestamp >= timestamp - 32;
-    if (good) {
-      u32 len = h->length;
-      if (len) {
-        if (len > 1024) len = 1024;
-        const u32 aid = h->type >> 16;
-        if (aid >= 1 && aid <= 15) { std::memcpy(&packets[(aid - 1) * 1024], pkt->data + sizeof(MpPacketHeader), len); ret |= static_cast<u16>(1 << aid); }
-      }
-      seen |= static_cast<u16>(1 << h->sender_id);
-      if ((seen & connected_mask_) == connected_mask_ || (ret & aidmask) == aidmask) { enet_packet_destroy(pkt); return ret; }
+    const u32 kind = h->type & 0xFFFF;
+    if (kind == 0) { keep.push_back(pkt); kept_++; continue; }
+    if (kind != 2 || h->timestamp + 32 < timestamp) { enet_packet_destroy(pkt); continue; }   // not a reply, or one to an earlier CMD
+    u32 len = h->length;
+    if (len) {
+      if (len > 1024) len = 1024;
+      const u32 aid = h->type >> 16;
+      if (aid >= 1 && aid <= 15) { std::memcpy(&packets[(aid - 1) * 1024], pkt->data + sizeof(MpPacketHeader), len); ret |= static_cast<u16>(1 << aid); }
     }
+    seen |= static_cast<u16>(1 << h->sender_id);
     enet_packet_destroy(pkt);
+    if ((seen & connected_mask_) == connected_mask_ || (ret & aidmask) == aidmask) { done = true; break; }
   }
+  if (!keep.empty()) {   // back to the head, in arrival order
+    std::queue<ENetPacket*> q;
+    for (ENetPacket* p : keep) q.push(p);
+    while (!rx_.empty()) { q.push(rx_.front()); rx_.pop(); }
+    rx_.swap(q);
+  }
+  if (!done) wait_timeouts_++;
+  return ret;
 }
 
 } // namespace ds::net

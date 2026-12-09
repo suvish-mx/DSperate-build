@@ -39,7 +39,7 @@ struct SessionConfig {
   bool jit = true;
   bool fast_timing = true;
   bool gpu3d = false;
-  int gpu_scale = 1;            // 3D internal resolution (1, 2 or 4); above 1 implies the GPU raster
+  int gpu_scale = 1;            // 3D internal resolution (1 to 10); above 1 implies the GPU raster
   // 0 off, 1 on (4x MSAA on the GPU raster, the hardware's blend on the CPU).
   int aa = 0;
   // Slot 2 when no GBA game is inserted (set_slot2_gba): the Guitar Grip

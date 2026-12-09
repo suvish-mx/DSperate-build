@@ -111,7 +111,7 @@ struct GpuRow {
 // Per-frame constants; pushed, not a buffer (changes every frame, small).
 struct GpuFrame {
   uint   npoly;
-  uint   scale;         // internal resolution multiplier (1 for P1)
+  uint   scale2;        // the raster's scale in half units: 2 is 1x, 5 is 2.5x, 8 is 4x (the image is 128 * scale2 x 96 * scale2)
   uint   dispcnt;       // DISP3DCNT: bit 3 is the blend enable the alpha blend reads
   uint   alpha_ref;     // already zeroed by the engine when DISP3DCNT bit 2 is clear
   uint   clear_color;   // the record clear_line() fills: RGB666 + alpha << 24
@@ -130,7 +130,8 @@ struct GpuFrame {
   // wscale / w (float bits), wscale a little under the frame's nearest w, so
   // the scene fills the clip range and the far end keeps its precision.
   uint   wscale;
-  uint   pad2_[2];
+  uint   fog_rgb;       // DS_FF2_VFOG: the fog colour's 6-bit channels, r | g << 8 | b << 16
+  uint   pad2_;
 };
 
 #define DS_FF_WBUFFER 0x1u   // frame depth-tests on W (SWAP_BUFFERS bit 1); triangle path picks pipelines by it
@@ -145,6 +146,9 @@ struct GpuFrame {
 #define DS_FF2_MSAA    0x2u   // 4x MSAA: vertices on pixel corners, so coverage is the polygon's true area
 #define DS_FF2_GAME_AA 0x10u   // the game has the DS's anti-aliasing on and video.aa is on (DISP3DCNT bit 4 as the CPU raster sees it): edge marking's half coverage
 #define DS_FF2_CENTRE  0x20u  // polygons of four or more vertices drawn as a fan around their centre (lean.vert)
+// The Vulkan raster's direct output (vk_lean.cpp Impl::vfog): the frame's fog is in the polygons' own draws, its density
+// worked out at each vertex and interpolated, and nothing fogs afterwards.
+#define DS_FF2_VFOG    0x40u
 #define DS_FF2_EDGEMARK 0x8u  // the draw leaves each pixel's front opaque polygon id, fog bit and depth for the edge marking pass (lean_mark.frag)
 
 // Render state too large for push constants (fog table, edge colours, toon

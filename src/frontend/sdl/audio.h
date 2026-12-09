@@ -5,6 +5,7 @@
 #include "core/spu/spu.h"
 
 #include <SDL2/SDL.h>
+#include <string>
 #include <vector>
 
 namespace ds { struct NDS; }
@@ -23,6 +24,15 @@ public:
   u32  rate() const { return rate_; }
   void close();
   bool active() const { return dev_ != 0; }
+  // Closes the output and opens it on `alsa_pcm` (an ALSA PCM name, for SDL's ALSA driver; empty: its default),
+  // keeping a pause: the handheld's headphone jack moving the sound from one sound card to another. A device that
+  // will not open is retried as a lost one is.
+  bool reopen(const std::string& alsa_pcm);
+  // The output closed while the handheld sleeps, and opened again on the same device after. A stream left open
+  // through a suspend is unmuted by ASoC's resume before its bit clock runs again, and the RG DS Plus's speaker
+  // amps then fail every start (aw88166: "pll check failed") until the stream is recovered.
+  void close_for_sleep();
+  void open_after_sleep();
 
   // Drains the SPU ring into the queue. With `drop`, whole frames are
   // discarded once the queue is at target depth (fast forward), or once it
@@ -83,6 +93,8 @@ public:
 
   void set_volume(int percent);   // 0..100
   int  volume() const { return volume_; }
+  // On top of the volume: the console's own, as a Q16 factor (65536: unity). OSperate's volume keys.
+  void set_gain_q16(u32 g) { gain_q16_ = g > 65536 ? 65536 : g; }
   void set_muted(bool m) { muted_ = m; }
   bool muted() const { return muted_; }
   void pause(bool p);       // stop the device and drop what is queued
@@ -109,7 +121,7 @@ private:
   // The output device went away under us (a Bluetooth or USB sink, HDMI unplugged, the daemon restarted): SDL stops
   // the device and nothing queued is ever played. push() notices, closes it and tries the default device again
   // about once a second until one opens.
-  bool lost_ = false, native_rate_ = true, quiet_open_ = false;
+  bool lost_ = false, native_rate_ = true, quiet_open_ = false, paused_ = false, slept_ = false;
   u32  lost_retry_ = 0;
   std::vector<s16> mic_;
   u32 frame_bytes_ = 0;
@@ -146,6 +158,7 @@ private:
   double trim_ = 0.0;    // controller's correction, as a fraction of the nominal rate
   double in_rate_ = 0.0;   // SPU's real rate (32728.5 on DS; not integral), 0 until first push
   int  volume_ = 100;
+  u32  gain_q16_ = 65536;
   bool muted_ = false;
 };
 

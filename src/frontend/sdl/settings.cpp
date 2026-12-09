@@ -26,7 +26,7 @@ const Choice kSeam[]     = {{"dark", N_("DARK")}, {"blend", N_("BLEND")}, {"blen
 const Choice kChunky[]   = {{"false", N_("OFF")}, {"mean", N_("DEFAULT")}, {"extreme", N_("ADAPTIVE")},
                             {"mode", N_("COMMON")}, {"tl", N_("FIRST")}, {"min", N_("DARKEST")}, {"max", N_("LIGHTEST")}};
 const Choice kColourProfile[] = {{"off", N_("OFF")}, {"nds", N_("DS")}, {"nds_lite", N_("DS LITE")}};
-const Choice kGpuScale[] = {{"1", "1X"}, {"2", "2X"}, {"4", "4X"}};
+const Choice kGpuScale[] = {{"1", "1X"}, {"1.5", "1.5X"}, {"2", "2X"}, {"2.5", "2.5X"}, {"3", "3X"}, {"3.5", "3.5X"}, {"4", "4X"}};
 const Choice kScreen[]   = {{"top", N_("TOP")}, {"bottom", N_("BOTTOM")}};
 // GBATEK's order, matching the firmware.
 const Choice kColour[]   = {{"0", N_("GREY")}, {"1", N_("BROWN")}, {"2", N_("RED")}, {"3", N_("PINK")},
@@ -41,9 +41,10 @@ const Choice kMonth[]    = {{"1", N_("JANUARY")}, {"2", N_("FEBRUARY")}, {"3", N
 const Choice kNetMode[]  = {{"off", N_("OFF")}, {"auto", N_("AUTO")}, {"host", N_("HOST")}, {"guest", N_("GUEST")},
                             {"internet", N_("INTERNET")}};
 // A plain-address DNS form also exists in the config but has nowhere in a
-// pick row. WIIMMFI is default since Nintendo WFC is gone; HOST resolves to
-// nothing unless pointed at a private server.
-const Choice kWifiDns[]  = {{"wiimmfi", "WIIMMFI"}, {"host", NC_("wifi.dns", "HOST")}};
+// pick row. WIIMMFI is default since Nintendo WFC is gone; WIILINK is the
+// other revival that serves DS games unpatched; HOST resolves to nothing
+// unless pointed at a private server.
+const Choice kWifiDns[]  = {{"wiimmfi", "WIIMMFI"}, {"wiilink", "WIILINK"}, {"host", NC_("wifi.dns", "HOST")}};
 const Choice kLanguage[] = {{"0", N_("JAPANESE")}, {"1", N_("ENGLISH")}, {"2", N_("FRENCH")},
                             {"3", N_("GERMAN")}, {"4", N_("ITALIAN")}, {"5", N_("SPANISH")}};
 const Choice kCheck[]    = {{"false", "[ ]"}, {"true", "[X]"}};
@@ -163,8 +164,8 @@ const Setting kEmuSettings[] = {
          N_("THE SUNLIGHT A BOKTAI CARTRIDGE SEES: 0 DARK, 10 FULL SUN")),
   pick("net.mode", N_("NETWORK FEATURES"), kNetMode, 5, "off", FlagLive, Dep::Net,
        N_("LOCAL WIRELESS, OR INTERNET. AUTO JOINS A SESSION, ELSE HOSTS ONE")),
-  pick("wifi.dns", "DNS", kWifiDns, 2, "wiimmfi", FlagRestart, Dep::NetInternet,
-       N_("WHERE THE GAME LOOKS UP ITS SERVERS. NINTENDO'S ARE GONE; WIIMMFI REPLACES THEM")),
+  pick("wifi.dns", "DNS", kWifiDns, 3, "wiimmfi", FlagRestart, Dep::NetInternet,
+       N_("WHERE THE GAME LOOKS UP ITS SERVERS. NINTENDO'S ARE GONE; WIIMMFI OR WIILINK REPLACE THEM")),
   end(),
 };
 
@@ -205,7 +206,7 @@ const Setting kVideoSettings[] = {
           N_("DS ACCURATE IN CPU RENDER, 4X MSAA ON GPU (VULKAN ONLY)")),
   boolean("video.gpu3d", "GPU 3D", "false", FlagLive, Dep::None,
           N_("DRAW THE 3D LAYER ON THE GPU WHEN POSSIBLE, OTHERWISE CPU IS USED")),
-  pick("video.gpu3d_scale", N_("GPU 3D SCALE"), kGpuScale, 3, "1", FlagLive, Dep::Gpu3dScale,
+  pick("video.gpu3d_scale", N_("GPU 3D SCALE"), kGpuScale, 7, "1", FlagLive, Dep::Gpu3dScale,
        N_("THE MOST THE GPU DRAWS 3D AT, TIMES THE DS'S (VULKAN ONLY). A SMALLER VIEW TAKES LESS. 2D STAYS AS IT IS")),
   boolean("video.fps", N_("FPS COUNTER"), "false", FlagLive, Dep::None,
           N_("FRAMES PER SECOND IN THE CORNER OF THE SCREEN")),
@@ -264,6 +265,8 @@ const Setting kUserSettings[] = {
          N_("NOT CHECKED AGAINST THE MONTH, AS THE CONSOLE DOES NOT EITHER")),
   pick("user.language", N_("LANGUAGE"), kLanguage, 6, "1", FlagRestart, Dep::None,
        N_("THE LANGUAGE MULTI-LANGUAGE GAMES START IN")),
+  number("emu.brightness", N_("BRIGHTNESS"), 1, 5, 1, "4", FlagLive, Dep::HostBacklight,
+         N_("THE SCREENS' BACKLIGHT, AS THE DSI'S FIVE LEVELS. THE DSI MENU'S OWN BUTTON MOVES IT TOO")),
   boolean("emu.dsi_user_sync", N_("SYNC DSI SETTINGS"), "true", FlagRestart, Dep::DsiFirmware,
           N_("ONE OWNER FOR THE DS AND THE DSI MENU. OFF KEEPS THE DSI'S SETTINGS APART")),
   pick("emu.dsi_camera_image", N_("DSI CAMERA PICTURE"), kCameraImages.data(), kMaxCameraImages, "", FlagLive | FlagVerbatim, Dep::DsiFirmware,

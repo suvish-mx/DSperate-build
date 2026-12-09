@@ -13,6 +13,8 @@
 #include "display_wl.h"
 
 #include <SDL2/SDL.h>
+#include <algorithm>
+#include <atomic>
 
 #include <memory>
 #include <string>
@@ -46,6 +48,8 @@ public:
   ~Display() { sync(); }
   bool open(const char* title, int scale, bool fullscreen, bool linear, bool vsync, const Layout& layout, int only_screen = -1, int display_index = 0);
   void close();
+  bool is_open() const { return win_ != nullptr; }
+  void wait_idle() const { sync(); }   // its presents finished (before what they read goes)
 
   // `merge`: the 3D merge for fb (video/presenter.h), or null; only for a
   // window merge3d_ok() said yes to before the frame was drawn.
@@ -58,6 +62,10 @@ public:
   // `held`: per screen, fb[s] (and the merge's words for it) stay as they are until the draw_async after next
   // (the core's handed frame, Gpu::hand_frame): shown from where they are instead of from a copy.
   static void draw_async(Display* const ds[], int n, const u32* const fb[SCREENS], const Merge3D* merge = nullptr, const bool* held = nullptr);
+  // Called once, by whichever of draw(), draw_async() or present() first puts a frame out (the start-up
+  // timeline in main.cpp); then cleared.
+  static inline std::atomic<void (*)()> first_shown{nullptr};
+  static void note_shown() { if (auto f = first_shown.exchange(nullptr, std::memory_order_relaxed)) f(); }
 
   // Per-scanline scaling: the core scales each line into place as it's
   // produced, straight into the window surface or a scanout tier's buffer
@@ -164,10 +172,10 @@ public:
     for (int i = 0; i < nviews_; ++i) if (views_[i].shown && views_[i].screen == screen) { out = views_[i].rect; return true; }
     return false;
   }
-  // The largest whole scale a shown view reaches, rounded up (a 640x480 view: 3): no finer 3D image shows more on this window.
-  int max_view_scale() const {
-    int m = 1;
-    for (int i = 0; i < nviews_; ++i) if (views_[i].shown) m = std::max({m, (views_[i].rect.w + static_cast<int>(SCREEN_W) - 1) / static_cast<int>(SCREEN_W), (views_[i].rect.h + static_cast<int>(SCREEN_H) - 1) / static_cast<int>(SCREEN_H)});
+  // The largest scale a shown view reaches in half units, rounded up (a 640x480 view: 5, 2.5x): no finer 3D image shows more on this window.
+  int max_view_scale2() const {
+    int m = 2;
+    for (int i = 0; i < nviews_; ++i) if (views_[i].shown) m = std::max({m, (2 * views_[i].rect.w + static_cast<int>(SCREEN_W) - 1) / static_cast<int>(SCREEN_W), (2 * views_[i].rect.h + static_cast<int>(SCREEN_H) - 1) / static_cast<int>(SCREEN_H)});
     return m;
   }
   // Colour correction for the Vulkan present to apply as it uploads the

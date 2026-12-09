@@ -73,7 +73,7 @@ constexpr int XBRZ_SCALE = 6;
 // 3D texel T goes into it:
 //   min((T * ka + C * kb + round) >> shift, 63)   per 6-bit channel,
 // then the line's master brightness (o * m + n) >> 4 and the 6 -> 8 bit
-// expansion, all exact in float. u_layer is the raster's record at u_scale
+// expansion, all exact in float. u_layer is the raster's record at u_scale2 (half units: the frame's own scale)
 // texels a DS pixel (an RGBA8 buffer holding the words: r, g, b of RGB666 and
 // the 5-bit alpha, a byte each). Pixels without 3D show the picture the other
 // filters made (u_base, filtered like the plain path).
@@ -83,7 +83,7 @@ precision highp int;
 precision highp usampler2D;
 uniform sampler2D u_base, u_frame, u_layer;
 uniform usampler2D u_words, u_xy, u_lines;
-uniform int u_scale, u_flags, u_mode;   // u_flags: 1 u_xy holds captured pixels' places, 2 some line has BG0 scrolled
+uniform int u_scale2, u_flags, u_mode;   // u_flags: 1 u_xy holds captured pixels' places, 2 some line has BG0 scrolled
 uniform vec2 u_out;
 in vec2 v_uv;
 out vec4 o_col;
@@ -114,8 +114,8 @@ void main() {
     away.x = float(int(lt << 3) >> 23);
     if (f.x + away.x < 0.0 || f.x + away.x >= 256.0) { o_col = base_colour(); return; }
   }
-  ivec2 lim = ivec2(256, 192) * u_scale - 1;
-  uvec4 p = uvec4(round(texelFetch(u_layer, clamp(ivec2((f + away) * float(u_scale)), ivec2(0), lim), 0) * 255.0));
+  ivec2 lim = ivec2(128, 96) * u_scale2 - 1;   // the frame's area, top left of the image
+  uvec4 p = uvec4(round(texelFetch(u_layer, clamp(ivec2((f + away) * (float(u_scale2) * 0.5)), ivec2(0), lim), 0) * 255.0));
   uint a3 = p.a & 31u;
   if (a3 == 0u) { o_col = base_colour(); return; }
   float q = (w & 0x40000000u) != 0u ? 2.0 : 1.0;   // a capture's 5 bits a channel
@@ -380,7 +380,7 @@ bool Presenter::init_hires() {
   hi_u_words_ = glGetUniformLocation(hi_prog_, "u_words");
   hi_u_xy_ = glGetUniformLocation(hi_prog_, "u_xy");
   hi_u_lines_ = glGetUniformLocation(hi_prog_, "u_lines");
-  hi_u_scale_ = glGetUniformLocation(hi_prog_, "u_scale");
+  hi_u_scale_ = glGetUniformLocation(hi_prog_, "u_scale2");
   hi_u_flags_ = glGetUniformLocation(hi_prog_, "u_flags");
   hi_u_mode_ = glGetUniformLocation(hi_prog_, "u_mode");
   hi_u_out_ = glGetUniformLocation(hi_prog_, "u_out");
@@ -554,7 +554,7 @@ void Presenter::draw_display(int d, const ScreenRect* rect, int filter, bool xbr
       glUniform1i(hi_u_words_, 3);
       glUniform1i(hi_u_xy_, 4);
       glUniform1i(hi_u_lines_, 5);
-      glUniform1i(hi_u_scale_, static_cast<GLint>(h.scale));
+      glUniform1i(hi_u_scale_, static_cast<GLint>(h.scale2));
       glUniform1i(hi_u_flags_, (h.coords ? 1 : 0) | (h.scrolled ? 2 : 0));
       glUniform1i(hi_u_mode_, xbrz ? LINEAR : filter);
       glUniform2f(hi_u_out_, static_cast<float>(r.w), static_cast<float>(r.h));

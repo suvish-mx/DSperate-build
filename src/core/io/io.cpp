@@ -55,6 +55,7 @@ void Io::reset() {
   exmemcnt = 0x6000; exmemcnt7 = 0; rcnt = 0; wifiwaitcnt = 0;   // boot2's ARM7 spins on these bits
   spicnt = 0; spidata = 0; spi_ready_at = 0; spi_busy_ = false; spi_flag_mode_ = false;
   spi_fw = SpiFirmware{}; spi_tsc = SpiTouch{}; spi_pm = SpiPower{}; spi_pm.regs[4] = 0x40;   // backlight register: external power absent
+  apply_host_battery(false);
   mic_ = nullptr; mic_count_ = 0; mic_start_ = 0;
   rtc = Rtc{};
   if (rtc_host_clock_) rtc_seed();
@@ -85,6 +86,7 @@ void Io::update_irq(Cpu cpu) {
 void Io::request_irq2(u32 bit) { dsi.if2 |= 1u << bit; update_irq(Cpu::ARM7); }
 
 void Io::request_irq(Cpu cpu, u32 bit) {
+  if (nds_.spu.cap_lazy()) nds_.spu.catch_up();
   CpuIo& c = cpu_io[ci(cpu)];
   // A level source (GX FIFO) re-requests every poll; skip the redundant
   // recompute when the bit's already set and the CPU is running.
@@ -332,6 +334,8 @@ u8 Io::spi_transfer(u8 value) {
         nds_.dsi_soft_reset_pending = true;
         nds_.cpu(Cpu::ARM7).halted = true;
       }
+      static const bool pm_log = std::getenv("DS_PM_LOG") != nullptr;   // every power chip write (backlights: reg 0 bits 2-3)
+      if (pm_log) std::fprintf(stderr, "[pm] reg %02x = %02x -> %02x (frame %llu)\n", full, value, p.regs[reg], (unsigned long long)nds_.frame_count);
       static const bool log = std::getenv("DS_MIC_LOG") != nullptr;
       if (log && (reg == 2 || reg == 3)) std::fprintf(stderr, "[mic] PMIC reg %u = %02x (frame %llu)\n", reg, value, (unsigned long long)nds_.frame_count);
       p.data = 0;
@@ -425,6 +429,12 @@ void Io::set_buttons(u32 pressed) {
 void Io::set_touch(int x, int y, bool down) {
   x = x < 0 ? 0 : (x > 255 ? 255 : x);
   y = y < 0 ? 0 : (y > 191 ? 191 : y);
+  {   // DS_FW_LOG: each tap, to line the transfers up with what was pressed
+    static const bool log = std::getenv("DS_FW_LOG") != nullptr;
+    static bool was_down = false;
+    if (log && down && !was_down) std::fprintf(stderr, "[fw] tap %d,%d (frame %llu)\n", x, y, (unsigned long long)nds_.frame_count);
+    was_down = down;
+  }
   if (nds_.dsi && spi_tsc.dsi_mode) {
     // DSi CODEC: pen state lives in bank 3 registers 0x09/0x0E plus a
     // "changed" flag on the next sample.
@@ -589,7 +599,37 @@ void Io::update_key_irq() {
   }
 }
 
+// DS_FW_LOG=1: each firmware flash transfer that touches the Wi-Fi settings (the DS's three access point slots, a
+// DSi's three more under them) or the user settings, with the frame it ended in; =2: every transfer. One line per
+// chip select, so a block read shows as one read of its whole length.
+static void fw_log_transfer(NDS& nds, const SpiFirmware& f) {
+  static const int level = [] { const char* e = std::getenv("DS_FW_LOG"); return e ? std::max(1, std::atoi(e)) : 0; }();
+  if (!level || !f.hold) return;
+  const auto& fw = nds.firmware;
+  const bool rw = f.cmd == 0x03 || f.cmd == 0x0A;
+  if (!rw) {
+    if (level >= 2 || (f.cmd != 0x05 && f.cmd != 0x06 && f.cmd != 0x04 && f.cmd != 0x9F))
+      std::fprintf(stderr, "[fw] cmd %02x, %u bytes (frame %llu)\n", f.cmd, f.pos, (unsigned long long)nds.frame_count);
+    return;
+  }
+  if (f.pos <= 4 || fw.size() < 0x20000) return;
+  const u32 len = f.pos - 4, size = static_cast<u32>(fw.size());
+  const u32 start = (f.addr - len) % size, end = start + len;
+  const u32 user = static_cast<u32>(fw[0x20] | (fw[0x21] << 8)) << 3;
+  const u32 lo = nds.dsi ? user - 0xA00 : user - 0x400;
+  if (level < 2 && (end <= lo || start >= user + 0x200)) return;
+  char what[64] = "";
+  if (start >= user) std::snprintf(what, sizeof what, " user settings %u", (start - user) / 0x100);
+  else if (start >= user - 0x400 && start < user - 0x100) {
+    const int slot = static_cast<int>((start - (user - 0x400)) / 0x100);
+    std::snprintf(what, sizeof what, " slot %d+%02x%s", slot + 1, (start - (user - 0x400)) & 0xFF, slot == nds.firmware_ap_slot ? " OURS" : "");
+  } else if (nds.dsi && start >= user - 0xA00 && start < user - 0x400)
+    std::snprintf(what, sizeof what, " slot %u+%03x", 4 + (start - (user - 0xA00)) / 0x200, (start - (user - 0xA00)) & 0x1FF);
+  std::fprintf(stderr, "[fw] %s %05x+%x%s (frame %llu)\n", f.cmd == 0x03 ? "read " : "WRITE", start, len, what, (unsigned long long)nds.frame_count);
+}
+
 void Io::spi_release() {
+  fw_log_transfer(nds_, spi_fw);
   spi_pm.hold = false; spi_fw.hold = false; spi_fw.addr = 0; spi_tsc.pos = 0; spi_tsc.dsi_pos = 0;
 }
 
@@ -664,9 +704,9 @@ void Io::rtc_seed() {
   nds_.sched.schedule(EventId::Rtc, r.next_tick, rtc_ev, 0);
 }
 
-// The date and time alone, from the host's local time.
+// The date and time alone, from the host's local time plus the offset the console's own clock settings left.
 void Io::rtc_seed_time() {
-  const std::time_t t = std::time(nullptr);
+  const std::time_t t = std::time(nullptr) + static_cast<std::time_t>(rtc_offset_s_);
   std::tm lt{};
 #if defined(_WIN32)
   localtime_s(&lt, &t);
@@ -684,6 +724,29 @@ void Io::rtc_seed_time() {
   else r.datetime[4] = static_cast<u8>(to_bcd(lt.tm_hour % 12) | (lt.tm_hour >= 12 ? 0x40 : 0));
   r.datetime[5] = to_bcd(lt.tm_min);
   r.datetime[6] = to_bcd(std::min(lt.tm_sec, 59));   // no leap seconds on this chip
+}
+
+s64 Io::rtc_offset_now() const {
+  // The chip's date and time and the host's local time, both as plain calendar seconds (no zone): their difference.
+  const Rtc& r = rtc;
+  std::tm g{};
+  g.tm_year = 100 + from_bcd(r.datetime[0]);
+  g.tm_mon = from_bcd(r.datetime[1] & 0x1F) - 1;
+  g.tm_mday = from_bcd(r.datetime[2] & 0x3F);
+  int hour = from_bcd(static_cast<u8>(r.datetime[4] & 0x3F));
+  if (!(r.status1 & 0x02) && (r.datetime[4] & 0x40)) hour += 12;   // 12-hour mode: the PM flag
+  g.tm_hour = hour;
+  g.tm_min = from_bcd(r.datetime[5] & 0x7F);
+  g.tm_sec = from_bcd(r.datetime[6] & 0x7F);
+  const std::time_t now = std::time(nullptr);
+  std::tm lt{};
+#if defined(_WIN32)
+  localtime_s(&lt, &now);
+  return static_cast<s64>(_mkgmtime(&g)) - static_cast<s64>(_mkgmtime(&lt));
+#else
+  localtime_r(&now, &lt);
+  return static_cast<s64>(timegm(&g)) - static_cast<s64>(timegm(&lt));
+#endif
 }
 
 void Io::start_rtc_clock() {
@@ -837,8 +900,8 @@ void Io::rtc_cmd_write(u8 v) {
     }
     break;
   case 0x40: if (pos == 1) { r.status2 = v; rtc_process_irq(2); } break;
-  case 0x20: if (pos >= 1 && pos <= 7) { r.datetime[pos - 1] = v; if (pos == 5) rtc_hour_written(); } break;
-  case 0x60: if (pos >= 1 && pos <= 3) { r.datetime[3 + pos] = v; if (pos == 1) rtc_hour_written(); } break;
+  case 0x20: if (pos >= 1 && pos <= 7) { r.datetime[pos - 1] = v; if (pos == 5) rtc_hour_written(); if (pos == 7) ++rtc_sets_; } break;
+  case 0x60: if (pos >= 1 && pos <= 3) { r.datetime[3 + pos] = v; if (pos == 1) rtc_hour_written(); if (pos == 3) ++rtc_sets_; } break;
   case 0x10: if (r.status2 & 0x04) { if (pos >= 1 && pos <= 3) r.alarm1[pos - 1] = v; } else if (pos == 1) r.alarm1[2] = v; break;
   case 0x50: if (pos >= 1 && pos <= 3) r.alarm2[pos - 1] = v; break;
   case 0x30: if (pos == 1) r.clock_adjust = v; break;
@@ -1502,11 +1565,52 @@ void Io::bptwl_reset() {
   r[0x12] = 0x00;                 // IRQ mode
   r[0x20] = 0x8F; r[0x21] = 0x07; // battery: charging, full
   r[0x30] = 0x13; r[0x31] = 0x00; // camera power
-  r[0x40] = 0x1F;                 // volume
-  r[0x41] = 0x04;                 // backlight
+  r[0x40] = dsi_volume_;          // volume: the level the console last had
+  r[0x41] = dsi_backlight_;       // backlight: the level the console last had
   r[0x60] = 0x00; r[0x61] = 0x01; r[0x62] = 0x50; r[0x63] = 0x00;
   for (u32 i = 0x70; i <= 0x77; ++i) r[i] = 0x00;   // 0x70 = boot flag
   r[0x80] = 0x10; r[0x81] = 0x64;
+  apply_host_battery(false);
+}
+
+Io::Backlight Io::backlight() const {
+  Backlight b;
+  b.upper = spi_pm.regs[0] & 0x08;
+  b.lower = spi_pm.regs[0] & 0x04;
+  if (nds_.dsi) b.level = (dsi.bptwl_regs[0x41] > 4 ? 4 : dsi.bptwl_regs[0x41]) + 1;
+  else {
+    static constexpr int kLite[4] = {1, 2, 4, 5};
+    b.level = kLite[spi_pm.regs[4] & 3];
+  }
+  return b;
+}
+
+void Io::set_backlight_level(int level) {
+  dsi_backlight_ = static_cast<u8>((level < 1 ? 1 : level > 5 ? 5 : level) - 1);
+  dsi.bptwl_regs[0x41] = dsi_backlight_;
+}
+
+void Io::set_host_battery(int percent, bool charging) {
+  host_battery_ = percent < 0 ? -1 : percent > 100 ? 100 : percent;
+  host_charging_ = charging;
+  apply_host_battery(true);
+}
+
+void Io::apply_host_battery(bool live) {
+  // The BPTWL's six levels (melonDS DSi_BPTWL): full, three quarters, half,
+  // low, almost empty, critical.
+  u8 level = 0x0F;
+  bool charging = true;
+  if (host_battery_ >= 0) {
+    const int p = host_battery_;
+    level = p >= 80 ? 0x0F : p >= 55 ? 0x0B : p >= 30 ? 0x07 : p >= 12 ? 0x03 : p >= 5 ? 0x01 : 0x00;
+    charging = host_charging_;
+  }
+  spi_pm.regs[1] = level <= 0x03 ? 0x01 : 0x00;   // DS: battery low (the power LED turns red)
+  u8& r = dsi.bptwl_regs[0x20];
+  const u8 was = r & 0x0F;
+  r = static_cast<u8>((charging ? 0x80 : 0x00) | level);
+  if (live && nds_.dsi && level <= 0x01 && level < was) bptwl_irq(level ? 0x20 : 0x10);   // battery low / empty
 }
 
 void Io::bptwl_irq(u8 flags) {
@@ -1514,15 +1618,23 @@ void Io::bptwl_irq(u8 flags) {
   if (dsi.bptwl_regs[0x12] & 0x01) request_irq2(IRQ2_BPTWL);
 }
 
-void Io::dsi_volume_button(bool up) {
-  if (!nds_.dsi) return;
+void Io::set_dsi_volume(int level) {
+  dsi_volume_ = static_cast<u8>(level < 0 ? 0 : level > 31 ? 31 : level);
+  dsi.bptwl_regs[0x40] = dsi_volume_;
+}
+
+int Io::volume_step(int level, bool up) {
   // The 32 volume steps as the keys walk them (melonDS's tables, read off the hardware).
   static constexpr u8 down_to[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x03, 0x04, 0x05, 0x06, 0x06, 0x07, 0x08, 0x09, 0x0A,
                                      0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A};
   static constexpr u8 up_to[32]   = {0x02, 0x03, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
                                      0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F};
-  u8& vol = dsi.bptwl_regs[0x40];
-  vol = (up ? up_to : down_to)[vol & 0x1F];
+  return (up ? up_to : down_to)[level & 0x1F];
+}
+
+void Io::dsi_volume_button(bool up) {
+  if (!nds_.dsi) return;
+  set_dsi_volume(volume_step(dsi_volume(), up));
   bptwl_irq(0x40);
 }
 
@@ -1568,8 +1680,8 @@ void Io::bptwl_write(u8 value, bool last) {
     dsi.bptwl_pos = 0xFFFFFFFF;
     return;
   }
-  if (p == 0x40) value &= 0x1F;
-  if (p == 0x41 && value > 4) value = 4;
+  if (p == 0x40) { value &= 0x1F; dsi_volume_ = value; }
+  if (p == 0x41) { if (value > 4) value = 4; dsi_backlight_ = value; }   // kept through a reset, as the BPTWL does
   if (p == 0x11 || p == 0x12 || p == 0x21 || p == 0x30 || p == 0x31 || p == 0x40 || p == 0x41 || p == 0x60 || p == 0x63 ||
       (p >= 0x70 && p <= 0x77) || p == 0x80 || p == 0x81)
     dsi.bptwl_regs[p] = value;

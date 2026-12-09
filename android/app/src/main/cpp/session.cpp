@@ -176,11 +176,11 @@ std::string Session::boot(const SessionConfig& cfg) {
     // to build them from SPIR-V); set before the first Vulkan device opens.
     ds::gpu::vk::Device::set_pipeline_cache_file(cfg.cache_dir + "/vk_pipelines.bin");
     std::string why;
-    nds.gpu3d.renderer().set_gpu_scale(static_cast<ds::u32>(scale));
+    nds.gpu3d.renderer().set_gpu_scale2(static_cast<ds::u32>(scale) * 2);
     if (!nds.gpu3d.renderer().set_gpu(true, &why)) {
       LOGW("gpu3d: unavailable (%s), drawing on the CPU", why.c_str());
     } else {
-      const ds::u32 got = nds.gpu3d.renderer().gpu_scale();
+      const ds::u32 got = nds.gpu3d.renderer().gpu_scale2() / 2;   // half units; NinDS offers whole steps
       LOGI("gpu3d: on (%s, %ux)", nds.gpu3d.renderer().gpu_api(), got);
       // Above 1x the 3D reaches the screen through the 3D split (core/gpu/split3d.h):
       // engine A composes without it and the presenter merges the raster's image.
@@ -748,12 +748,12 @@ void Session::run_one_frame() {
         hs.on = false;
         ds::gpu::Gpu::Split3DScreen sf;
         if (!nds.gpu.split3d_screen(sc, &sf)) continue;
-        ds::u32 sc_scale = 1;
-        void* buf = nds.gpu3d.renderer().gpu_layer_buffer(sf.gen, &sc_scale);
+        ds::u32 sc_scale2 = 2;   // the frame's own (the raster draws some frames at 1x or half scale)
+        void* buf = nds.gpu3d.renderer().gpu_layer_buffer(sf.gen, &sc_scale2);
         if (!buf) { resolve |= sf.live; continue; }
         const size_t n = static_cast<size_t>(ds::SCREEN_W) * ds::SCREEN_H;
         hs.on = true;
-        hs.scale = sc_scale;
+        hs.scale2 = sc_scale2;
         hs.buffer = static_cast<AHardwareBuffer*>(buf);
         AHardwareBuffer_acquire(hs.buffer);
         hs.words.assign(sf.words, sf.words + n);

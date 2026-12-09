@@ -36,8 +36,11 @@ namespace ds::jit {
 namespace {
 // 32-bit: A32 reaches the stubs with `b`/`bl` (+-32 MB).
 constexpr size_t ARENA_BYTES = sizeof(void*) >= 8 ? (64u << 20) : (32u << 20);
-constexpr size_t BLOCK_MARGIN = 64u << 10;    // max bytes one block may emit
-// Bounds Block metadata growth (reset forced when reached).
+// A stretch with less room than this is left for a new one (the
+// backends want 1 KB for an instruction). Most blocks are a few hundred bytes;
+// a larger one that does not fit is translated again in a new stretch.
+constexpr size_t STRETCH_LEAST = 2048;
+// Bounds Block metadata growth (stretches are reclaimed when reached).
 constexpr size_t MAX_BLOCKS = ARENA_BYTES / 4 * 3 / sizeof(Block);
 
 Runtime g_rt;
@@ -166,6 +169,7 @@ void kill_block(JitCpu& jc, Block* b, bool park = true) {
   if (static_cast<u32>(jc.lut[idx]) == b->key) jc.lut[idx] = LUT_EMPTY_KEY;
   jc.blocks.erase(b->key);
   count_live(jc, b, false);
+  --g_rt.stretches[b->stretch].live;
   g_rt.stats.blocks_invalidated++;
 }
 
@@ -184,7 +188,6 @@ void reset_arena() {
   if (churn::on()) ++churn::resets;
   Runtime& r = g_rt;
   for (JitCpu& jc : r.cpus) {
-    for (Block* b : jc.all_blocks) if (!b->pooled) delete b;
     jc.all_blocks.clear();
     jc.pieces.clear();
     jc.blocks.clear();
@@ -195,11 +198,14 @@ void reset_arena() {
   }
   for (auto& kv : r.code_pages) set_code_tag(kv.first, false);
   r.code_pages.clear();
-  r.fm_blocks.clear();   // fm_slow (guest sites) survives
-  r.fm_rels.clear();
+  r.stretches.clear();   // fm_slow (guest sites) survives
+  r.free_stretches.clear();
+  r.fm_sites = 0;
+  r.free_blocks.clear();
   r.block_pool.clear();
   r.blocks_live = 0;
-  r.pos = r.stubs_end;
+  r.pos = r.cold_pos = r.next = r.stubs_end;
+  r.cur_stretch = 0;
   r.need_reset = false;
   r.stats.flushes++;
 }
@@ -277,7 +283,10 @@ static void perf_map_add(const Block* b, bool arm9) {
   FILE* map = perf_map_file();
   if (!map) return;
   std::fprintf(map, "%llx %x jit%c_%08x%s\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(b->entry)),
-               b->size, arm9 ? '9' : '7', key_pc(b->key), key_thumb(b->key) ? "t" : "");
+               b->hot_size, arm9 ? '9' : '7', key_pc(b->key), key_thumb(b->key) ? "t" : "");
+  if (b->size > b->hot_size)
+    std::fprintf(map, "%llx %x jit%c_%08x%s_cold\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(b->cold)),
+                 b->size - b->hot_size, arm9 ? '9' : '7', key_pc(b->key), key_thumb(b->key) ? "t" : "");
 }
 
 static void perf_map_stubs(const Runtime& r) {
@@ -356,6 +365,7 @@ static void register_block(JitCpu& jc, Block* b) {
   }
   jc.blocks[b->key] = b;
   count_live(jc, b, true);
+  ++r.stretches[b->stretch].live;
   lut_insert(jc, b);
 }
 
@@ -392,7 +402,7 @@ static void install(JitCpu& jc, Block* b) {
   Runtime& r = g_rt;
   if (r.debug) {
     std::fprintf(stderr, "[jit] block %08x (%u bytes):", b->key, b->size);
-    for (u32 i = 0; i < b->size; i += 4) { u32 w; std::memcpy(&w, b->entry + i, 4); std::fprintf(stderr, " %08x", w); }
+    for (u32 i = 0; i < b->size; i += 4) { u32 w; std::memcpy(&w, i < b->hot_size ? b->entry + i : b->cold + (i - b->hot_size), 4); std::fprintf(stderr, " %08x", w); }
     std::fputc('\n', stderr);
   }
   perf_map_add(b, jc.arm9);
@@ -425,6 +435,73 @@ static void fm_drain(Runtime& r) {
   r.fm_ring_n = 0;
 }
 
+// The arena or the block table is full: the stretches with the fewest live
+// blocks are emptied, a sixteenth of them at a time, and translate() fills
+// them again. Most of what goes is dead already (code a game wrote over or
+// unmapped); live blocks that go are translated again when next run. Called
+// only from translate(), so no block is running: the caller, if it is
+// translated code, is left by a jump and not returned to (jit_h_link checks
+// that its site is still there before patching it).
+static void reclaim() {
+  Runtime& r = g_rt;
+  static std::vector<u32> order;
+  order.clear();
+  for (u32 i = 0; i < r.stretches.size(); ++i) if (!r.stretches[i].free && i != r.cur_stretch) order.push_back(i);
+  if (order.empty()) return;
+  const size_t n = std::min(order.size(), std::max<size_t>(4, r.stretches.size() / 16));
+  std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n), order.end(), [&r](u32 a, u32 b) {
+    return r.stretches[a].live != r.stretches[b].live ? r.stretches[a].live < r.stretches[b].live : a < b; });
+  order.resize(n);
+  for (u32 i : order) r.stretches[i].doomed = true;
+  u64 killed = 0;
+  for (u32 i : order) {
+    Runtime::Stretch& st = r.stretches[i];
+    for (Block* b : st.blocks) {
+      JitCpu& jc = jc_of(b);
+      if (!b->dead) { remove_from_page_lists(b); kill_block(jc, b, false); ++killed; }
+      else if (const auto it = jc.parked.find(b->key); it != jc.parked.end()) {
+        std::vector<Block*>& v = it->second;
+        v.erase(std::remove(v.begin(), v.end(), b), v.end());
+        if (v.empty()) jc.parked.erase(it);
+      }
+      b->reclaimed = true;
+      if (const auto it = jc.pieces.find(key_pc(b->key) >> JitCpu::PIECE_SHIFT); it != jc.pieces.end()) {
+        std::vector<Block*>& v = it->second.blocks;
+        v.erase(std::remove(v.begin(), v.end(), b), v.end());
+      }
+    }
+    // Links into it from code that stays become `bl link` again.
+    for (const Runtime::LinkIn& l : st.links_in) {
+      const Runtime::Stretch& from = r.stretches[l.from];
+      if (from.doomed || from.free || from.gen != l.from_gen) continue;
+      std::memcpy(l.site, &l.orig, 4);
+      sync_icache(l.site, 4);
+    }
+  }
+  for (JitCpu& jc : r.cpus) {
+    std::vector<Block*>& v = jc.all_blocks;
+    v.erase(std::remove_if(v.begin(), v.end(), [](const Block* b) { return b->reclaimed; }), v.end());
+  }
+  for (u32 i : order) {
+    Runtime::Stretch& st = r.stretches[i];
+    for (Block* b : st.blocks) { *b = Block{}; r.free_blocks.push_back(b); }
+    r.blocks_live -= st.blocks.size();
+    r.fm_sites -= st.fm_rels.size();
+    st.blocks.clear(); st.links_in.clear(); st.fm_blocks.clear(); st.fm_rels.clear();
+    st.live = 0; st.doomed = false; st.free = true; ++st.gen;
+    r.free_stretches.push_back(i);
+  }
+  // Links recorded from the code that went are forgotten, so the lists do not grow with every pass.
+  for (Runtime::Stretch& st : r.stretches) {
+    if (st.free) continue;
+    std::vector<Runtime::LinkIn>& v = st.links_in;
+    v.erase(std::remove_if(v.begin(), v.end(), [&r](const Runtime::LinkIn& l) { return r.stretches[l.from].gen != l.from_gen; }), v.end());
+  }
+  r.stats.reclaims++;
+  r.stats.stretches_reclaimed += n;
+  r.stats.reclaim_killed += killed;
+}
+
 Block* translate(JitCpu& jc, u32 key) {
   DS_PROF(JIT_TX);   // nested in the CPU9/CPU7 slice
   Runtime& r = g_rt;
@@ -446,7 +523,10 @@ Block* translate(JitCpu& jc, u32 key) {
       churn::lead_n++; churn::lead_sum += dt;
     }
   }
-  if (r.pos + BLOCK_MARGIN > r.cap || r.blocks_live >= MAX_BLOCKS) return nullptr;   // caller resets the arena
+  if (r.blocks_live >= r.max_blocks) {
+    reclaim();
+    if (r.blocks_live >= r.max_blocks) return nullptr;   // caller resets the arena
+  }
   {
     const u64 f = jc.ctx->nds->frame_count;
     if (f != r.tx_frame) { r.tx_frame = f; r.tx_in_frame[0] = r.tx_in_frame[1] = 0; }
@@ -457,25 +537,61 @@ Block* translate(JitCpu& jc, u32 key) {
       if (show) { static bool reg = (std::atexit([] { std::fprintf(stderr, "[jit] most blocks translated in a frame: %u\n", g_rt.tx_max); }), true); (void)reg; }
     }
   }
-  Block* b = &r.block_pool.emplace_back(Block{});
-  b->key = key;
-  b->owner = jc.arm9 ? 0 : 1;
-  b->pooled = true;
-  u32 size = 0;
+  Block* b;
+  if (r.free_blocks.empty()) b = &r.block_pool.emplace_back(Block{});
+  else { b = r.free_blocks.back(); r.free_blocks.pop_back(); }
   r.fm_new.clear();
   {
     DS_PROF(JIT_TX_GEN);
-    if (!backend::translate_block(jc, key, r.arena + r.pos, BLOCK_MARGIN, *b, size)) { r.block_pool.pop_back(); r.fm_new.clear(); return nullptr; }
+    // Into the stretch being filled while it has room for an ordinary block;
+    // one that does not fit there is translated again in a new stretch.
+    bool fresh = false, done = false;
+    for (;;) {
+      if (fresh || r.cold_pos - r.pos < STRETCH_LEAST) {
+        if (r.free_stretches.empty() && r.next + Runtime::STRETCH > r.cap) reclaim();   // arena full
+        r.stats.stretch_waste += r.cold_pos - r.pos;
+        if (!r.free_stretches.empty()) {
+          r.cur_stretch = r.free_stretches.back();
+          r.free_stretches.pop_back();
+          r.stretches[r.cur_stretch].free = false;
+        } else {
+          if (r.next + Runtime::STRETCH > r.cap) break;   // nothing could go
+          r.cur_stretch = static_cast<u32>(r.stretches.size());
+          r.stretches.emplace_back();
+          r.next += Runtime::STRETCH;
+        }
+        r.pos = r.stubs_end + size_t{r.cur_stretch} * Runtime::STRETCH;
+        r.cold_pos = r.pos + Runtime::STRETCH;
+        fresh = true;
+      }
+      *b = Block{};
+      b->key = key;
+      b->owner = jc.arm9 ? 0 : 1;
+      b->stretch = r.cur_stretch;
+      r.fm_new.clear();
+      done = backend::translate_block(jc, key, r.arena + r.pos, r.arena + r.cold_pos, *b);
+      if (done || fresh) break;
+      fresh = true;
+    }
+    if (!done) { *b = Block{}; r.free_blocks.push_back(b); r.fm_new.clear(); return nullptr; }
   }
   b->entry = r.arena + r.pos;
-  b->size = size;
   if (!r.fm_new.empty()) {
-    r.fm_blocks.push_back({b->entry, b->size, static_cast<u32>(r.fm_rels.size()), static_cast<u32>(r.fm_new.size())});
-    r.fm_rels.insert(r.fm_rels.end(), r.fm_new.begin(), r.fm_new.end());
+    Runtime::Stretch& st = r.stretches[b->stretch];
+    st.fm_blocks.push_back({b->entry, b->hot_size, static_cast<u32>(st.fm_rels.size()), static_cast<u32>(r.fm_new.size())});
+    st.fm_rels.insert(st.fm_rels.end(), r.fm_new.begin(), r.fm_new.end());
+    r.fm_sites += r.fm_new.size();
     r.fm_new.clear();
   }
-  r.pos += (b->size + 15) & ~size_t{15};
-  { DS_PROF(JIT_TX_ICACHE); sync_icache(b->entry, b->size); }
+  // Hot sections go end to end: 16-byte alignment measured 0.2-1.1 % slower on the RK3566 (2026-12-04).
+  r.pos += (b->hot_size + 3) & ~size_t{3};
+  r.cold_pos = static_cast<size_t>(b->cold - r.arena);
+  {
+    DS_PROF(JIT_TX_ICACHE);
+    sync_icache(b->entry, b->hot_size);
+    if (b->size > b->hot_size) sync_icache(b->cold, b->size - b->hot_size);
+  }
+  r.stretches[b->stretch].blocks.push_back(b);
   { DS_PROF(JIT_TX_INSTALL); install(jc, b); }
   return b;
 }
@@ -622,9 +738,15 @@ extern "C" const void* jit_h_lookup(CpuContext* cpu, u32 key) {
 extern "C" const void* jit_h_link(CpuContext* cpu, u32 key, u8* patch_site) {
   JitCpu& jc = *static_cast<JitCpu*>(cpu->jit);
   if (is_cold(jc, key)) { cpu->hot.regs[15] = key_r15(key); return g_rt.exit_r15; }   // unpatched: linked once the target is warm
+  Runtime& r = g_rt;
+  const u32 from = r.stretch_at(patch_site), from_gen = r.stretches[from].gen;
   const u8* native = find_native(jc, key);
-  if (g_rt.debug) std::fprintf(stderr, "[jit] link %08x -> %p at %p (budget %d)\n", key, static_cast<const void*>(native), static_cast<void*>(patch_site), cpu->hot.cycle_budget);
-  if (!native) { cpu->hot.regs[15] = key_r15(key); return g_rt.flush_exit; }
+  if (r.debug) std::fprintf(stderr, "[jit] link %08x -> %p at %p (budget %d)\n", key, static_cast<const void*>(native), static_cast<void*>(patch_site), cpu->hot.cycle_budget);
+  if (!native) { cpu->hot.regs[15] = key_r15(key); return r.flush_exit; }
+  // Translating the target may have reclaimed the stretch the site was in.
+  if (r.stretches[from].gen != from_gen || r.stretches[from].free) return native;
+  u32 orig; std::memcpy(&orig, patch_site, 4);
+  r.stretches[r.stretch_at(native)].links_in.push_back({patch_site, orig, from, from_gen});
   backend::patch_link(patch_site, native);
   sync_icache(patch_site, 4);
   return native;
@@ -719,15 +841,17 @@ static void fm_fault(int sig, siginfo_t* si, void* uctx) {
 #endif
   const Runtime::FmRel* site = nullptr;
   const u8* block = nullptr;
-  {
-    auto it = std::upper_bound(r.fm_blocks.begin(), r.fm_blocks.end(), pc,
+  const uintptr_t arena = reinterpret_cast<uintptr_t>(r.arena);
+  if (r.arena && pc >= arena + r.stubs_end && pc < arena + r.next) {
+    const Runtime::Stretch& st = r.stretches[(pc - arena - r.stubs_end) / Runtime::STRETCH];
+    auto it = std::upper_bound(st.fm_blocks.begin(), st.fm_blocks.end(), pc,
                                [](uintptr_t p, const Runtime::FmBlock& b) { return p < reinterpret_cast<uintptr_t>(b.entry); });
-    if (it != r.fm_blocks.begin()) {
+    if (it != st.fm_blocks.begin()) {
       const Runtime::FmBlock& b = *(it - 1);
       const uintptr_t off = pc - reinterpret_cast<uintptr_t>(b.entry);
       if (off < b.size)
         for (u32 k = 0; k < b.count; ++k)
-          if (r.fm_rels[b.first + k].fault == off) { site = &r.fm_rels[b.first + k]; block = b.entry; break; }
+          if (st.fm_rels[b.first + k].fault == off) { site = &st.fm_rels[b.first + k]; block = b.entry; break; }
     }
   }
   bool in_view = false;
@@ -785,6 +909,7 @@ bool attach(NDS& nds, bool arm9, bool arm7) {
   if (r.arena && r.stubs_fast != g_fast_timing) {
     reset_arena();
     backend::emit_stubs(r);
+    r.cold_pos = r.next = r.pos;
     r.stubs_fast = g_fast_timing;
   }
   if (!r.arena) {
@@ -808,11 +933,17 @@ bool attach(NDS& nds, bool arm9, bool arm7) {
     }
     r.arena = static_cast<u8*>(p);
     r.cap = ARENA_BYTES;
+    r.max_blocks = MAX_BLOCKS;
+    // To exercise reclaim(): DS_JIT_ARENA_KB, the room for blocks, and DS_JIT_MAX_BLOCKS.
+    if (const char* e = std::getenv("DS_JIT_MAX_BLOCKS")) r.max_blocks = std::clamp<size_t>(static_cast<size_t>(std::atoll(e)), 64, MAX_BLOCKS);
     for (int c = 0; c < 2; ++c) {
       r.cpus[c].lut = reinterpret_cast<u64*>(r.arena + c * LUT_STRIDE);
       for (u32 i = 0; i < LUT_SIZE; ++i) r.cpus[c].lut[i] = LUT_EMPTY_KEY;
     }
     backend::emit_stubs(r);
+    r.cold_pos = r.next = r.pos;
+    if (const char* e = std::getenv("DS_JIT_ARENA_KB"))
+      r.cap = std::min(r.cap, r.stubs_end + std::max<size_t>(static_cast<size_t>(std::atoll(e)) << 10, 8 * Runtime::STRETCH));
     r.stubs_fast = g_fast_timing;
     perf_map_stubs(r);
     r.strict = std::getenv("DS_JIT_STRICT") != nullptr;
@@ -935,17 +1066,23 @@ void report(std::FILE* out) {
   // DS_JIT_DUMP=<path>: dump the arena at exit after a "<base> <size>" line.
   if (const char* dump = std::getenv("DS_JIT_DUMP")) {
     if (FILE* f = std::fopen(dump, "wb")) {
-      std::fprintf(f, "%llx %llx\n", (unsigned long long)reinterpret_cast<uintptr_t>(g_rt.arena), (unsigned long long)g_rt.pos);
-      std::fwrite(g_rt.arena, 1, g_rt.pos, f);
+      std::fprintf(f, "%llx %llx\n", (unsigned long long)reinterpret_cast<uintptr_t>(g_rt.arena), (unsigned long long)g_rt.next);
+      std::fwrite(g_rt.arena, 1, g_rt.next, f);
       std::fclose(f);
     }
   }
   std::fprintf(out, "[jit] blocks %llu, inline instrs %llu, fallback executions %llu, slow accesses %llu, entries %llu, invalidated %llu, revived %llu, flushes %llu\n",
                (unsigned long long)s.blocks_translated, (unsigned long long)s.instrs_translated, (unsigned long long)s.instrs_fallback,
                (unsigned long long)s.slow_accesses, (unsigned long long)s.entries, (unsigned long long)s.blocks_invalidated, (unsigned long long)s.blocks_revived, (unsigned long long)s.flushes);
+  if (s.reclaims)
+    std::fprintf(out, "[jit] reclaimed %llu stretches in %llu passes, %llu live blocks with them\n",
+                 (unsigned long long)s.stretches_reclaimed, (unsigned long long)s.reclaims, (unsigned long long)s.reclaim_killed);
+  std::fprintf(out, "[jit] code: %llu KiB hot, %llu KiB cold, in %zu KiB of stretches (%llu KiB left at their ends)\n",
+               (unsigned long long)(s.hot_bytes >> 10), (unsigned long long)((s.code_bytes - s.hot_bytes) >> 10),
+               (g_rt.next - g_rt.stubs_end) >> 10, (unsigned long long)(s.stretch_waste >> 10));
   if (g_rt.cpus[0].fastmem || g_rt.cpus[1].fastmem)
     std::fprintf(out, "[jit] fastmem: %llu site faults (rewritten to the walk), %zu guest sites on the walk, %zu registered sites\n",
-                 static_cast<unsigned long long>(g_rt.fm_faults), g_rt.fm_slow.size() + g_rt.fm_ring_n, g_rt.fm_rels.size());
+                 static_cast<unsigned long long>(g_rt.fm_faults), g_rt.fm_slow.size() + g_rt.fm_ring_n, g_rt.fm_sites);
   if (s.bios_sha1_blocks) std::fprintf(out, "[jit] DSi BIOS SHA-1 blocks run natively: %llu\n", (unsigned long long)s.bios_sha1_blocks);
   if (s.slices_interpreted) std::fprintf(out, "[jit] cold code: %llu slices interpreted (DS_JIT_WARM)\n", (unsigned long long)s.slices_interpreted);
   if (const cpu::WaitLoopStats& w = cpu::wait_loop_stats(); w.runs)

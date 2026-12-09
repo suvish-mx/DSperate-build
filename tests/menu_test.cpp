@@ -7,6 +7,8 @@
 #include "check.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
@@ -18,6 +20,7 @@ using B = ds::io::Io::Button;
 
 namespace {
 u32 press(B b) { return 1u << b; }
+void dump_page(const Menu& m, const char* name);
 
 // Every row of the root page, in order, so the switch and the labels cannot
 // drift apart silently.
@@ -36,6 +39,26 @@ void test_root_rows() {
   CHECK(m.input(press(B::BTN_A)) == Menu::Result::Reset);         // row 4
   m.input(press(B::BTN_DOWN));
   CHECK(m.input(press(B::BTN_A)) == Menu::Result::Quit);          // row 5
+
+  // POWER CYCLE and SWAP between RESET and QUIT once the frontend offers them; gone in a network session.
+  Menu c;
+  c.set_console_rows(true, 2);
+  c.set_open(true);
+  for (int i = 0; i < 5; ++i) c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::PowerCycle);    // row 5
+  c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Swap);          // row 6
+  c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Quit);          // row 7
+  c.set_console_rows(false, 0);
+  c.set_open(true);
+  for (int i = 0; i < 5; ++i) c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Quit);
+  c.set_console_rows(true, 1);
+  c.set_network_session(true);
+  c.set_open(true);
+  for (int i = 0; i < 9; ++i) c.input(press(B::BTN_DOWN));
+  CHECK(c.input(press(B::BTN_A)) == Menu::Result::Quit);          // no state, reset or console rows
 }
 
 // The slot page's delete mode: Y in, A arms a used slot, A again deletes it.
@@ -279,22 +302,20 @@ void test_sign_in_collects_both_fields() {
   to_row(m, kCheevosVisibleRow);
   m.input(press(B::BTN_A));                 // no set loaded, so the account page
   m.input(press(B::BTN_A));                 // SIGN IN -> the username editor
-  // One character is enough: the editor starts on a space, and UP steps the
-  // character, which the TextEdit tests already cover.
-  m.input(press(B::BTN_UP));
-  m.input(press(B::BTN_A));                 // accept the username
-  m.input(press(B::BTN_UP));
-  m.input(press(B::BTN_A));                 // accept the password
+  // One character is enough: A types the key the keyboard opens on, START accepts.
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_START));             // accept the username
+  m.input(press(B::BTN_RIGHT));
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_START));             // accept the password
   CHECK(host.sign_ins.size() == 1);
-  CHECK(!host.sign_ins[0].first.empty());
-  CHECK(!host.sign_ins[0].second.empty());
+  CHECK(host.sign_ins[0].first == "q");
+  CHECK(host.sign_ins[0].second == "w");
 }
 
-// A slot the cursor moved past without a character being chosen is still a
-// space in the buffer. For a credential that is not a space the player wants
-// -- neither field may contain one -- so it must not be submitted: it would
-// only produce a sign-in failure with no visible cause.
-void test_sign_in_drops_skipped_slots() {
+// Neither credential may contain a space, so the keyboard does not type one into them: it would only
+// produce a sign-in failure with no visible cause. The symbol layer's unused keys type nothing either.
+void test_sign_in_takes_no_spaces() {
   FakeCheevos host;
   Menu m;
   m.set_cheevos_host(&host);
@@ -302,28 +323,20 @@ void test_sign_in_drops_skipped_slots() {
   to_row(m, kCheevosVisibleRow);
   m.input(press(B::BTN_A));                 // account page
   m.input(press(B::BTN_A));                 // SIGN IN -> username
-
-  // Choose a character, skip two slots, choose another.
   const auto typed_with_a_gap = [&] {
-    m.input(press(B::BTN_UP));
-    m.input(press(B::BTN_RIGHT));
-    m.input(press(B::BTN_RIGHT));
-    m.input(press(B::BTN_RIGHT));
-    m.input(press(B::BTN_UP));
     m.input(press(B::BTN_A));
+    m.input(press(B::BTN_X));               // the space key
+    m.input(press(B::BTN_R)); m.input(press(B::BTN_DOWN)); m.input(press(B::BTN_DOWN)); m.input(press(B::BTN_LEFT));
+    m.input(press(B::BTN_A));               // an unused key on the symbol layer
+    m.input(press(B::BTN_R)); m.input(press(B::BTN_UP)); m.input(press(B::BTN_UP)); m.input(press(B::BTN_RIGHT));
+    m.input(press(B::BTN_A));
+    m.input(press(B::BTN_START));
   };
   typed_with_a_gap();                       // username
   typed_with_a_gap();                       // password
-
   CHECK(host.sign_ins.size() == 1);
-  const std::string& user = host.sign_ins[0].first;
-  const std::string& pass = host.sign_ins[0].second;
-  CHECK(user.find(' ') == std::string::npos);
-  CHECK(pass.find(' ') == std::string::npos);
-  // Two characters were chosen in each, and the gap is gone rather than
-  // padded: the length is the proof.
-  CHECK(user.size() == 2);
-  CHECK(pass.size() == 2);
+  CHECK(host.sign_ins[0].first == "qq");
+  CHECK(host.sign_ins[0].second == "qq");
 }
 
 // Abandoning the username prompt must not leave a half-finished sign-in behind
@@ -336,9 +349,15 @@ void test_cancelling_sign_in_sends_nothing() {
   to_row(m, kCheevosVisibleRow);
   m.input(press(B::BTN_A));                 // account page
   m.input(press(B::BTN_A));                 // SIGN IN
-  m.input(press(B::BTN_UP));
+  m.input(press(B::BTN_A));                 // a character typed
   m.input(press(B::BTN_B));                 // abandon
   CHECK(host.sign_ins.empty());
+  // ... and a sign-in started afresh asks for the username again, not the password.
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_A)); m.input(press(B::BTN_START));
+  CHECK(host.sign_ins.empty());
+  m.input(press(B::BTN_A)); m.input(press(B::BTN_START));
+  CHECK(host.sign_ins.size() == 1);
 }
 
 void test_sign_out_is_offered_when_signed_in() {
@@ -578,6 +597,106 @@ void test_slot_notice() {
   std::fill(fb.begin(), fb.end(), 0xDEADBEEF);
   m.draw(ds::sdl::Canvas{fb.data() + (w + 2) + 1, static_cast<ds::u32>(w + 2), w, h});
   CHECK(std::find(fb.begin(), fb.end(), kWarn) == fb.end());
+}
+
+// The Wi-Fi page: a stand-in host records what the menu asks of it.
+struct FakeWifi final : ds::sdl::WifiHost {
+  std::vector<Network> nets;
+  State st = State::Idle;
+  u32 rev = 0;
+  int scans = 0;
+  std::vector<std::pair<std::string, std::string>> joins;   // ssid, passphrase
+  State state() const override { return st; }
+  u32 revision() const override { return rev; }
+  std::string status() const override { return st == State::Scanning ? "SCANNING..." : "CONNECTED TO Home net  192.168.1.39"; }
+  int count() const override { return static_cast<int>(nets.size()); }
+  Network network(int i) const override { return nets[static_cast<size_t>(i)]; }
+  void scan() override { ++scans; }
+  void join(const Network& n, const std::string& pass) override { joins.emplace_back(n.ssid, pass); }
+};
+
+// DS_MENU_DUMP=DIR: the pages as PPM files, to look at.
+void dump_page(const Menu& m, const char* name) {
+  const char* dir = std::getenv("DS_MENU_DUMP");
+  if (!dir) return;
+  const int w = 1024, h = 768;
+  std::vector<u32> fb(static_cast<size_t>(w) * h, 0xFF204020);
+  m.draw(ds::sdl::Canvas{fb.data(), static_cast<u32>(w), w, h});
+  std::FILE* f = std::fopen((std::string(dir) + "/" + name + ".ppm").c_str(), "wb");
+  if (!f) return;
+  std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+  for (u32 px : fb) { const unsigned char rgb[3] = {static_cast<unsigned char>(px >> 16), static_cast<unsigned char>(px >> 8), static_cast<unsigned char>(px)}; std::fwrite(rgb, 1, 3, f); }
+  std::fclose(f);
+}
+
+void test_wifi_page() {
+  FakeWifi w;
+  w.nets = {{"Home net", "Home net", "wpa", -48}, {"Caf\\xc3\\xa9", "Caf\xC3\xA9", "open", -60}, {"Work", "Work", "eap", -70},
+            {"A network with a name as long as names get", "A network with a name as long as names get", "sae", -85}};
+  Menu m;
+  m.set_wifi_host(&w);
+  m.open_wifi();
+  CHECK(m.open() && w.scans == 1);                                  // opening looks for networks
+  dump_page(m, "wifi-list");
+  // A scan under way takes no input but B.
+  w.st = FakeWifi::State::Scanning;
+  CHECK(m.input(press(B::BTN_A)) == Menu::Result::None && w.joins.empty());
+  dump_page(m, "wifi-scanning");
+  w.st = FakeWifi::State::Idle;
+  // An open network joins at once, with no passphrase asked for.
+  m.input(press(B::BTN_DOWN));
+  CHECK(m.input(press(B::BTN_A)) == Menu::Result::None);
+  CHECK(w.joins.size() == 1 && w.joins[0].first == "Caf\\xc3\\xa9" && w.joins[0].second.empty());
+  // A sign-in network is refused where it stands.
+  m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_A));
+  CHECK(w.joins.size() == 1);
+  dump_page(m, "wifi-refused");
+  m.input(press(B::BTN_Y));
+  CHECK(w.scans == 2);
+  // A secured one opens the keyboard: "q", capital "W", "1", a symbol, a space, one deleted; START joins.
+  m.input(press(B::BTN_UP)); m.input(press(B::BTN_UP));
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_A));                                          // q (the keyboard opens on it)
+  m.input(press(B::BTN_L)); m.input(press(B::BTN_RIGHT)); m.input(press(B::BTN_A));   // W
+  m.input(press(B::BTN_L)); m.input(press(B::BTN_UP)); m.input(press(B::BTN_LEFT)); m.input(press(B::BTN_A));   // 1
+  m.input(press(B::BTN_R)); m.input(press(B::BTN_A));               // !
+  m.input(press(B::BTN_X));                                          // space
+  m.input(press(B::BTN_R)); m.input(press(B::BTN_A)); m.input(press(B::BTN_Y));       // 1, deleted
+  dump_page(m, "wifi-keyboard");
+  m.input(press(B::BTN_R)); dump_page(m, "wifi-symbols"); m.input(press(B::BTN_R));
+  CHECK(w.joins.size() == 1);
+  CHECK(m.input(press(B::BTN_START)) == Menu::Result::None);
+  CHECK(w.joins.size() == 2 && w.joins[1].first == "Home net" && w.joins[1].second == "qW1! ");
+  // B on the keyboard goes back to the list with nothing joined; B on the list leaves.
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_A));
+  CHECK(m.input(press(B::BTN_B)) == Menu::Result::None && w.joins.size() == 2);
+  CHECK(m.input(press(B::BTN_B)) == Menu::Result::Resume);
+  // A list that shrinks under the selection (a new scan) keeps the selection on it.
+  m.open_wifi();
+  for (int i = 0; i < 3; ++i) m.input(press(B::BTN_DOWN));
+  w.nets.resize(1); ++w.rev;
+  m.update(0, 0, 16);
+  CHECK(m.dirty());
+  m.input(press(B::BTN_A));
+  m.input(press(B::BTN_A)); m.input(press(B::BTN_START));
+  CHECK(w.joins.size() == 3 && w.joins[2].first == "Home net");
+  // Both pages stay inside the canvas at every size the frontend draws at.
+  m.open_wifi();
+  w.nets.assign(30, {"Home net", "Home net", "wpa", -48});
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& [cw, ch] : {std::pair{256, 192}, std::pair{640, 480}, std::pair{1024, 768}}) {
+      std::vector<u32> fb(static_cast<size_t>(cw + 2) * (ch + 2), 0x12345678);
+      m.draw(ds::sdl::Canvas{fb.data() + (cw + 2) + 1, static_cast<u32>(cw + 2), cw, ch});
+      bool clean = true;
+      for (int y = 0; y < ch + 2; ++y)
+        for (int x = 0; x < cw + 2; ++x)
+          if ((y == 0 || y == ch + 1 || x == 0 || x == cw + 1) && fb[static_cast<size_t>(y) * (cw + 2) + x] != 0x12345678) clean = false;
+      CHECK(clean);
+    }
+    m.input(press(B::BTN_A));   // then the keyboard
+  }
 }
 
 void test_text_metrics() {
@@ -919,6 +1038,11 @@ struct FakeHost : ds::sdl::SettingsHost {
   std::map<std::string, bool> off;      // rows the test has switched off
   std::vector<std::string> writes;      // keys set, in order
   bool per_game = false, game = true, pad = false, capturing_ = false;
+  bool card2 = false;                   // a card in the second slot
+  Eject eject_result = Eject::Done;
+  int ejects = 0;
+  bool second_card() const override { return card2; }
+  Eject eject_second_card() override { ++ejects; if (eject_result == Eject::Done) card2 = false; return eject_result; }
   const char* user_note = nullptr;   // non-null when a firmware dump holds them
   std::string pending;                  // what the "device" is about to report
   int commits = 0;
@@ -1211,14 +1335,16 @@ void test_network_features_row() {
   for (int i = 0; i < ds::sdl::settings_count(t); ++i)
     if (!std::strcmp(t[i].key, "wifi.dns")) dns = &t[i];
   CHECK(dns != nullptr);
-  CHECK(dns->type == ds::sdl::Setting::Type::Pick && dns->nchoices == 2);
+  CHECK(dns->type == ds::sdl::Setting::Type::Pick && dns->nchoices == 3);
   CHECK(dns->depends == ds::sdl::Dep::NetInternet);
   CHECK(dns->flags & ds::sdl::FlagRestart);
   // Wiimmfi by default: Nintendo's own servers are gone, so the host's
   // resolver -- what a real DS used -- reaches nothing.
   CHECK(ds::sdl::default_value(*dns) == "wiimmfi");
-  CHECK(ds::sdl::step_value(*dns, "wiimmfi", +1, h) == "host");
+  CHECK(ds::sdl::step_value(*dns, "wiimmfi", +1, h) == "wiilink");
+  CHECK(ds::sdl::step_value(*dns, "wiilink", +1, h) == "host");
   CHECK(ds::sdl::step_value(*dns, "host", +1, h) == "wiimmfi");
+  CHECK(ds::sdl::display_value(*dns, "wiilink") == "WIILINK");
   CHECK(ds::sdl::display_value(*dns, "wiimmfi") == "WIIMMFI");
   // The DNS row is not one of the rows a session greys out: it is a setting
   // for the session, not one the session forbids.
@@ -1557,21 +1683,91 @@ void test_text_editor() {
   m.input(press(B::BTN_A));
   m.input(press(B::BTN_A));                                    // the nickname editor
   CHECK(h.writes.empty());                                     // opening writes nothing
-  m.input(press(B::BTN_UP));                                   // A -> B
+  m.input(press(B::BTN_A));                                    // the field was all capitals, so the keyboard is: Q
   m.input(press(B::BTN_B));                                    // abandon
   CHECK(h.kv["user.nickname"] == "AB");                        // ... and nothing was kept
-  m.input(press(B::BTN_A));                                    // open it again
-  m.input(press(B::BTN_UP));                                   // A -> B
-  m.input(press(B::BTN_A));                                    // commit
-  CHECK(h.kv["user.nickname"] == "BB");
-  // The cursor moves along the field and past its end, up to the length the
-  // firmware keeps; the table wraps rather than running off its end.
+  m.input(press(B::BTN_A));                                    // open it again: the name is there to go on from
+  m.input(press(B::BTN_Y));                                    // B deleted
+  m.input(press(B::BTN_A));                                    // Q
+  m.input(press(B::BTN_L)); m.input(press(B::BTN_A));          // q
+  m.input(press(B::BTN_X));                                    // a space inside a name is kept
+  m.input(press(B::BTN_R)); m.input(press(B::BTN_UP)); m.input(press(B::BTN_A));   // !
+  m.input(press(B::BTN_X));                                    // one at the end is not
+  dump_page(m, "nickname-keyboard");
+  m.input(press(B::BTN_START));                                // commit
+  CHECK(h.kv["user.nickname"] == "AQq !");
+  // Never past the length the firmware keeps, whatever is pressed.
   m.input(press(B::BTN_A));
-  for (int i = 0; i < 40; ++i) m.input(press(B::BTN_RIGHT));
-  for (int i = 0; i < 40; ++i) m.input(press(B::BTN_UP));
-  for (int i = 0; i < 8; ++i) m.input(press(B::BTN_L));        // round every table and back
+  for (int i = 0; i < 40; ++i) m.input(press(B::BTN_A));
+  for (int i = 0; i < 8; ++i) m.input(press(B::BTN_L));
+  m.input(press(B::BTN_START));
+  CHECK(h.kv["user.nickname"].size() == 10);
+  // An emptied field is written empty (the host puts its default back).
   m.input(press(B::BTN_A));
-  CHECK(h.kv["user.nickname"].size() <= 10);                   // never past the field
+  for (int i = 0; i < 12; ++i) m.input(press(B::BTN_Y));
+  m.input(press(B::BTN_START));
+  CHECK(h.kv["user.nickname"].empty());
+}
+
+// EJECT SD CARD 2 sits on the Options page between the pages and the save-to switch, only while a
+// second card is in, and says how the eject went.
+void test_second_card_row() {
+  const auto open_options = [](Menu& m) {
+    m.set_open(true);
+    for (int i = 0; i < 3; ++i) m.input(press(B::BTN_DOWN));
+    m.input(press(B::BTN_A));
+  };
+  {
+    FakeHost h;                                                  // no card: the row after the pages is save-to
+    Menu m;
+    m.set_settings_host(&h);
+    open_options(m);
+    for (int i = 0; i < 6; ++i) m.input(press(B::BTN_DOWN));
+    m.input(press(B::BTN_A));
+    CHECK(h.ejects == 0 && h.per_game);
+  }
+  FakeHost h;
+  h.card2 = true;
+  h.eject_result = FakeHost::Eject::Busy;
+  Menu m;
+  m.set_settings_host(&h);
+  open_options(m);
+  for (int i = 0; i < 6; ++i) m.input(press(B::BTN_DOWN));
+  dump_page(m, "options-card");
+  m.input(press(B::BTN_A));                                      // the running game is on it
+  CHECK(h.ejects == 1 && h.card2 && !h.per_game);
+  dump_page(m, "options-card-busy");
+  h.eject_result = FakeHost::Eject::Done;
+  m.input(press(B::BTN_A));                                      // asked again, and it goes
+  CHECK(h.ejects == 2 && !h.card2);
+  dump_page(m, "options-card-ejected");
+  m.input(press(B::BTN_A));                                      // nothing left to eject
+  CHECK(h.ejects == 2);
+  m.input(press(B::BTN_DOWN));                                   // the save-to switch is still under it
+  m.input(press(B::BTN_A));
+  CHECK(h.per_game);
+  m.input(press(B::BTN_DOWN));                                   // and the list wraps from there
+  m.input(press(B::BTN_A));                                      // EMULATION
+  CHECK(m.input(press(B::BTN_B)) == Menu::Result::None);
+  // Left and opened again with the card gone: the row is too.
+  m.input(press(B::BTN_B));
+  m.input(press(B::BTN_A));
+  for (int i = 0; i < 6; ++i) m.input(press(B::BTN_DOWN));
+  m.input(press(B::BTN_A));
+  CHECK(!h.per_game && h.ejects == 2);
+  // The page stays inside the canvas with the row there.
+  h.card2 = true;
+  m.input(press(B::BTN_B));
+  m.input(press(B::BTN_A));
+  for (const auto& [cw, ch] : {std::pair{256, 192}, std::pair{640, 480}, std::pair{1024, 768}}) {
+    std::vector<u32> fb(static_cast<size_t>(cw + 2) * (ch + 2), 0x12345678);
+    m.draw(ds::sdl::Canvas{fb.data() + (cw + 2) + 1, static_cast<u32>(cw + 2), cw, ch});
+    bool clean = true;
+    for (int y = 0; y < ch + 2; ++y)
+      for (int x = 0; x < cw + 2; ++x)
+        if ((y == 0 || y == ch + 1 || x == 0 || x == cw + 1) && fb[static_cast<size_t>(y) * (cw + 2) + x] != 0x12345678) clean = false;
+    CHECK(clean);
+  }
 }
 
 // The DS Options page is editable either way: with a generated firmware the
@@ -1725,7 +1921,7 @@ int main() {
   test_cheevos_row_hidden_without_a_host();
   test_achievements_row_opens_the_account_page();
   test_sign_in_collects_both_fields();
-  test_sign_in_drops_skipped_slots();
+  test_sign_in_takes_no_spaces();
   test_cancelling_sign_in_sends_nothing();
   test_sign_out_is_offered_when_signed_in();
   test_account_switches_toggle();
@@ -1755,9 +1951,11 @@ int main() {
   test_controls_repaints_when_a_capture_is_cancelled();
   test_controls_opens_on_the_pad();
   test_text_editor();
+  test_second_card_row();
   test_ds_options_with_a_firmware_dump();
   test_save_target_switch();
   test_canvas_sizes();
+  test_wifi_page();
   std::printf("menu: ok\n");
   return 0;
 }

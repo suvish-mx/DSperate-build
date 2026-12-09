@@ -6,8 +6,16 @@
 // interrupts, touchscreen samples over SPI).
 #include "core/nds.h"
 #include "core/input/input_log.h"
+#include "frontend/sdl/host_backlight.h"
+#include "frontend/sdl/host_battery.h"
+#include "frontend/sdl/power_key.h"
+#include "frontend/sdl/volume_keys.h"
+#include "frontend/sdl/headphone_jack.h"
+#include "frontend/sdl/host_leds.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <vector>
 #include <cstring>
@@ -745,7 +753,170 @@ static void test_camera_frames() {
   CHECK((f[0] & 0xFF) == 191);                                                                   // nothing to show: the bars
 }
 
+// A command to an empty SD slot ends in a response timeout instead of never
+// ending: the DSi Menu polls for it after waking from sleep.
+static void test_sd_empty_slot_times_out() {
+  NDS nds;
+  nds.io.sd.reset();                      // port 0 selected, no card attached
+  CHECK((nds.io.sd.read(0x01C) & 0x0020) == 0);   // the slot reads empty
+  nds.io.sd.write(0x000, 13);             // CMD13 (SEND_STATUS)
+  CHECK(nds.io.sd.read(0x01E) & 0x0040);  // ERR6: response timeout
+  CHECK((nds.io.sd.read(0x01C) & 1) == 0);
+}
+
+// The console's backlights as the frontend reads them: PM register 0's screen bits,
+// a DS Lite's register 4 levels, a DSi's BPTWL 0x41 kept through a reset.
+static void test_backlight() {
+  auto np = std::make_unique<NDS>();
+  NDS& nds = *np;
+  pmic_write(nds, 0x00, 0x0D);                       // sound on, both backlights
+  auto b = nds.io.backlight();
+  CHECK(b.upper && b.lower);
+  pmic_write(nds, 0x00, 0x05);                       // upper off
+  b = nds.io.backlight();
+  CHECK(!b.upper && b.lower);
+  const int lite[4] = {1, 2, 4, 5};
+  for (u8 v = 0; v < 4; ++v) { pmic_write(nds, 0x04, v); CHECK_EQ(nds.io.backlight().level, lite[v]); }
+
+  auto dp = std::make_unique<NDS>();
+  NDS& d = *dp;
+  d.dsi = true;
+  d.io.bptwl_reset();
+  CHECK_EQ(d.io.backlight().level, 5);               // the reset's 0x41 = 4
+  d.io.set_backlight_level(2);
+  CHECK_EQ(d.io.dsi.bptwl_regs[0x41], 1);
+  d.io.bptwl_reset();
+  CHECK_EQ(d.io.backlight().level, 2);               // kept, as the BPTWL keeps it
+  d.io.set_backlight_level(9);
+  CHECK_EQ(d.io.backlight().level, 5);
+
+  using namespace ds::sdl::host_backlight;
+  CHECK_EQ(raw_for_level(5, 1666), 1666);
+  CHECK(raw_for_level(1, 1666) > 0 && raw_for_level(1, 1666) < raw_for_level(2, 1666));
+  for (int l = 1; l < 5; ++l) CHECK(raw_for_level(l, 1666) < raw_for_level(l + 1, 1666));
+  CHECK_EQ(raw_for_level(0, 1666), raw_for_level(1, 1666));
+  CHECK(raw_for_level(1, 7) >= 1);
+  CHECK_EQ(controller_address("/proc/device-tree/dsi@fe070000/panel@0"), 0xfe070000LL);
+  CHECK(controller_address("/proc/device-tree/dsi@fe060000/panel@0") < controller_address("/proc/device-tree/dsi@fe070000/panel@0"));
+  CHECK_EQ(controller_address("/proc/device-tree/panel/x"), -1LL);
+}
+
+// The DSi's volume kept through a reset; the keys' steps and holds; the console gain's curve.
+// The headphone jack: a plug's bouncing contact settles before the sound moves, once.
+// The power LED follows the console's battery-low bit: green, red blinking when low, steady red asleep.
+static void test_power_led() {
+  auto np = std::make_unique<NDS>();
+  NDS& nds = *np;
+  nds.io.set_host_battery(80, false);
+  CHECK(!nds.io.battery_low());
+  nds.io.set_host_battery(30, false);
+  CHECK(!nds.io.battery_low());                      // still "half"
+  nds.io.set_host_battery(29, false);
+  CHECK(nds.io.battery_low());                       // the console's own low threshold
+  nds.io.set_host_battery(29, true);
+  CHECK(nds.io.battery_low());                       // charging does not clear it
+  nds.io.set_host_battery(-1, false);
+  CHECK(!nds.io.battery_low());                      // no host battery: full
+  using S = ds::sdl::HostLeds::State;
+  CHECK(ds::sdl::host_leds::state_for(false, false) == S::Green);
+  CHECK(ds::sdl::host_leds::state_for(false, true) == S::Green);
+  CHECK(ds::sdl::host_leds::state_for(true, false) == S::RedBlink);
+  CHECK(ds::sdl::host_leds::state_for(true, true) == S::RedSteady);
+}
+
+static void test_headphone_jack() {
+  using J = ds::sdl::HeadphoneJackState;
+  J j;
+  j.reset(false);
+  CHECK(!j.tick(1000));
+  j.event(true, 1000);
+  j.event(false, 1010);                       // the contact breaks...
+  j.event(true, 1030);                        // ...and makes again
+  CHECK(!j.tick(1030 + J::kSettleMs - 1));    // not yet still long enough
+  CHECK(j.tick(1030 + J::kSettleMs));
+  CHECK(j.settled);
+  CHECK(!j.tick(5000));                       // news once
+  j.event(false, 6000);
+  j.event(true, 6050);                        // pulled and pushed back in: no change in the end
+  CHECK(!j.tick(7000));
+  CHECK(j.settled);
+  j.event(false, 8000);
+  CHECK(j.tick(8000 + J::kSettleMs));
+  CHECK(!j.settled);
+}
+
+static void test_console_volume() {
+  auto dp = std::make_unique<NDS>();
+  NDS& d = *dp;
+  d.dsi = true;
+  d.io.set_dsi_volume(12);
+  d.io.bptwl_reset();
+  CHECK_EQ(d.io.dsi_volume(), 12);
+  d.io.dsi_volume_button(true);
+  CHECK_EQ(d.io.dsi_volume(), 0x11);                 // the hardware's walk from 12
+  d.io.bptwl_reset();
+  CHECK_EQ(d.io.dsi_volume(), 0x11);
+  CHECK_EQ(ds::io::Io::volume_step(31, true), 31);
+  CHECK_EQ(ds::io::Io::volume_step(1, false), 0);
+  CHECK_EQ(ds::io::Io::volume_step(0, true), 2);
+
+  ds::sdl::VolumeKeysState k;
+  CHECK_EQ(k.event(true, true, 1000), 1);           // a press is a step
+  CHECK_EQ(k.tick(1200), 0);                          // before the delay
+  CHECK_EQ(k.tick(1400), 1);                          // the first repeat
+  CHECK_EQ(k.tick(1450), 0);
+  CHECK_EQ(k.tick(1520), 1);
+  CHECK_EQ(k.tick(5000), 1);                          // a stall is one step
+  CHECK_EQ(k.tick(5050), 0);
+  CHECK_EQ(k.event(true, false, 5060), 0);
+  CHECK_EQ(k.tick(9000), 0);                          // released
+  CHECK_EQ(k.event(false, true, 9000), -1);
+  CHECK_EQ(k.event(true, false, 9010), 0);           // the other key's release leaves this hold
+  CHECK_EQ(k.tick(9400), -1);
+
+  using ds::sdl::console_gain_q16;
+  CHECK_EQ(console_gain_q16(0), 0u);
+  CHECK_EQ(console_gain_q16(31), 65536u);
+  CHECK(console_gain_q16(1) > 0);
+  for (int l = 1; l < 31; ++l) CHECK(console_gain_q16(l) < console_gain_q16(l + 1));
+}
+
+// The console's clock as an offset from the host's: seeded with it, measured back, and a whole date and time
+// written by the console counted (a read is not).
+static void test_rtc_offset() {
+  auto np = std::make_unique<NDS>();
+  NDS& nds = *np;
+  nds.io.start_rtc_clock();
+  CHECK(std::llabs(static_cast<long long>(nds.io.rtc_offset_now())) <= 1);
+  nds.io.set_rtc_offset(3 * 86400 + 125);
+  nds.io.resync_rtc_clock();
+  CHECK(std::llabs(static_cast<long long>(nds.io.rtc_offset_now()) - (3 * 86400 + 125)) <= 1);
+
+  const u32 sets = nds.io.rtc_sets();
+  read_status1(nds);
+  CHECK_EQ(nds.io.rtc_sets(), sets);
+  nds.bus.dma_write16(Cpu::ARM7, 0x04000138, 0x0000);
+  nds.bus.dma_write16(Cpu::ARM7, 0x04000138, 0x0004);   // CS rising: start
+  rtc_send(nds, 0x26);                                    // write the date and time
+  for (u8 b : {0x30, 0x01, 0x15, 0x02, 0x10, 0x20, 0x00}) rtc_send(nds, b);   // 2030-01-15, Tuesday, 10:20:00
+  nds.bus.dma_write16(Cpu::ARM7, 0x04000138, 0x0000);
+  CHECK_EQ(nds.io.rtc_sets(), sets + 1);
+  std::tm g{};
+  g.tm_year = 130; g.tm_mon = 0; g.tm_mday = 15; g.tm_hour = 10; g.tm_min = 20;
+  const std::time_t now = std::time(nullptr);
+  std::tm lt{};
+  localtime_r(&now, &lt);
+  const long long want = static_cast<long long>(timegm(&g)) - static_cast<long long>(timegm(&lt));
+  CHECK(std::llabs(static_cast<long long>(nds.io.rtc_offset_now()) - want) <= 1);
+}
+
 int main() {
+  test_backlight();
+  test_rtc_offset();
+  test_console_volume();
+  test_headphone_jack();
+  test_power_led();
+  test_sd_empty_slot_times_out();
   test_camera_frames();
   test_div();
   test_sqrt();
@@ -811,6 +982,58 @@ int main() {
     d.io.dsi_power_button(true);
     d.io.dsi_power_button(false);
     CHECK(d.dsi_soft_reset_pending);
+  }
+  // The host's battery: BPTWL register 0x20 on a DSi, the power chip's low bit on a DS; kept over a reset.
+  {
+    NDS d;
+    d.dsi = true;
+    d.io.bptwl_reset();
+    u8* r = d.io.dsi.bptwl_regs;
+    CHECK(r[0x20] == 0x8F && d.io.spi_pm.regs[1] == 0);      // no host battery: full, on the charger
+    d.io.set_host_battery(64, false);
+    CHECK(r[0x20] == 0x0B && d.io.spi_pm.regs[1] == 0);
+    d.io.set_host_battery(64, true);
+    CHECK(r[0x20] == 0x8B);
+    r[0x12] = 0x01; r[0x10] = 0; d.io.dsi.if2 = 0;
+    d.io.set_host_battery(8, false);                          // almost empty: the low interrupt
+    CHECK(r[0x20] == 0x01 && r[0x10] == 0x20 && (d.io.dsi.if2 & (1u << io::IRQ2_BPTWL)) && d.io.spi_pm.regs[1] == 1);
+    r[0x10] = 0;
+    d.io.set_host_battery(7, false);                          // same level: raised once
+    CHECK(r[0x10] == 0);
+    d.io.set_host_battery(2, false);
+    CHECK(r[0x20] == 0x00 && r[0x10] == 0x10);                // empty
+    d.io.reset();
+    CHECK(r[0x20] == 0x00 && d.io.spi_pm.regs[1] == 1);      // the reset keeps the host's level
+    d.io.set_host_battery(-1, false);
+    CHECK(r[0x20] == 0x8F && d.io.spi_pm.regs[1] == 0);
+  }
+  {
+    using namespace ds::sdl::host_battery;
+    CHECK(is_system_battery("Battery", "") && is_system_battery("Battery", "System") && !is_system_battery("Battery", "Device"));
+    CHECK(is_charger("USB") && is_charger("Mains") && is_charger("USB_PD") && !is_charger("Battery"));
+    CHECK(charging("Full", true, true) && !charging("Charging", false, true));   // a charger node decides
+    CHECK(charging("Charging", false, false) && charging("Full", false, false) && !charging("Discharging", false, false));
+  }
+  // The power key under OSperate: a tap is a sleep, a 2 s hold a power off (once), and a wake's own press is neither.
+  {
+    using ds::sdl::PowerPress;
+    ds::sdl::PowerKeyState k;
+    CHECK(k.event(true, 0) == PowerPress::None);
+    CHECK(k.tick(400) == PowerPress::None);
+    CHECK(k.event(false, 500) == PowerPress::Short);
+    CHECK(k.event(true, 1000) == PowerPress::None);
+    CHECK(k.tick(2999) == PowerPress::None);
+    CHECK(k.tick(3000) == PowerPress::Long);
+    CHECK(k.tick(3500) == PowerPress::None);
+    CHECK(k.event(false, 4000) == PowerPress::None);           // the hold's release is not a tap
+    k.down = true;                                            // woke by a press still held
+    k.ignore_until_release(5000);
+    CHECK(k.event(false, 5100) == PowerPress::None);           // its release
+    CHECK(k.event(true, 5500) == PowerPress::None);            // still settling
+    CHECK(k.event(false, 5600) == PowerPress::None);
+    CHECK(k.tick(6000) == PowerPress::None);                   // settled, key up
+    CHECK(k.event(true, 7000) == PowerPress::None);
+    CHECK(k.event(false, 7100) == PowerPress::Short);
   }
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
   std::puts("io: ok");

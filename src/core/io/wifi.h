@@ -44,16 +44,34 @@ public:
     mp_ = mp;
     if (mp_ && on_) mp_->begin();
   }
+  // After a loaded state or a reset, which change the radio behind the power switch: the transport hears
+  // of the radio only from the switch, so it is told again.
+  void retell_transport() { if (!mp_) return; if (on_) mp_->begin(); else mp_->end(); }
   void set_net_driver(NetDriver* net) { net_ = net; }
   // Frames actually put on the air, not just radio power-on. Diagnostic
   // only; not in save state.
   u32 tx_frames() const { return tx_frames_; }
   MpTransport* transport() const { return mp_; }
 
+  // Probe requests heard for the Nintendo Wi-Fi USB Connector's network: the console's connection settings
+  // are searching for one (their "Nintendo Wi-Fi USB Connector" button). The built-in access point does not
+  // answer them. A frontend that sets the host's Wi-Fi up takes the count going up as its cue. Not in a state.
+  u32 usb_connector_probes() const { return usb_connector_probes_; }
   u32 host_syncs() const { return host_syncs_; }   // times this console, as MP host, synced a client
   // In a local-wireless exchange now, as host (armed beacon slot) or client
   // (has an association). Distinguishes Download Play from a Slot-1 launch.
   bool mp_active() const { return is_mp_ || is_mp_client_; }
+  // A peer is blocked on this console's emulation right now. As an MP client: a host frame is taken and not
+  // yet received in full (its timestamp still ahead, or receiving), and a CMD's reply goes out at its end.
+  // As the MP host: the replies are in (the CMD slot is in its reply window) and the ACK the clients wait
+  // for is not out. A frontend that paces a session's frame in slices does not pause while this holds.
+  // As the MP host (beacon slot armed, not a client): this console's wireless clock in microseconds, which
+  // a transport may promise its clients (MpTransport::host_horizon); 0 otherwise.
+  u64 mp_host_us() const { return (on_ && is_mp_ && !is_mp_client_) ? us_timestamp_ : 0; }
+  bool mp_peer_waiting() const {
+    if (is_mp_client_ && (rx_timestamp_ != 0 || (com_status_ & 1))) return true;
+    return (com_status_ & 2) && tx_cur_slot_ == 1 && tx_slots_[1].cur_phase == 2;
+  }
   void trace_frame(int frame);
   const u8* mac() const { return reinterpret_cast<const u8*>(&io_[W_MACAddr0 / 2]); }
   const u8* bssid() const { return reinterpret_cast<const u8*>(&io_[W_BSSID0 / 2]); }
@@ -95,6 +113,7 @@ private:
   static constexpr u32 kTimeCheckMask = ~u32(kTimerInterval - 1);
 
   NDS& nds_;
+  u32 usb_connector_probes_ = 0;
   MpTransport* mp_ = nullptr;
   NetDriver*   net_ = nullptr;
 

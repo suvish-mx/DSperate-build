@@ -80,16 +80,16 @@ public:
   // a refused frame (texture arena full, list past the buffers) goes to the
   // band workers. May decline (no driver); `why` takes the reason. Coordinator only.
   bool set_gpu(bool on, std::string* why = nullptr);
-  // The GPU raster's scale (1-4): its image of the 3D layer (gpu_layer) at
-  // 256 * n x 192 * n for a compositor that merges it (split3d.h); the record
+  // The GPU raster's scale in half units (2-8: 1x, 1.5x ... 4x): its image of the 3D layer (gpu_layer) at
+  // 128 * n x 96 * n for a compositor that merges it (split3d.h); the record
   // every CPU reader gets (the composite, display capture) stays 1x, one
   // texel of each block. Only a raster that hands its image over scales
   // (Vulkan). Takes
   // effect at the next rendered frame (the raster is rebuilt, as for AA).
-  void set_gpu_scale(u32 n) { gpu_scale_ = n < 1 ? 1 : n > 10 ? 10 : n; }   // 1x to 10x (NinDS: upstream takes 1, 2 or 4)
-  u32 gpu_scale() const;   // what the raster in use draws at
+  void set_gpu_scale2(u32 n) { gpu_scale2_ = n < 2 ? 2 : n > 20 ? 20 : n; }   // NinDS: up to 10x (upstream stops at 4x, 8)
+  u32 gpu_scale2() const;   // what the raster in use draws at (half units)
   void gpu_pin(u64 a, u64 b);   // Raster3D::pin, by FrameRef::gpu_gen
-  u32 gpu_scale_wanted() const { return gpu_scale_; }
+  u32 gpu_scale2_wanted() const { return gpu_scale2_; }
   bool gpu_active() const { return gpu_on_; }
   // GPU frame `gen` (FrameRef::gpu_gen) as an image on the raster's device,
   // for a compositor there (Raster3D::layer); gpu_layers(): the raster has
@@ -102,7 +102,7 @@ public:
   // Android: GPU frame `gen` as an AHardwareBuffer (Raster3D::layer_buffer), the GPU done with it (waits),
   // and the scale its picture is at; a live frame the raster refused gives the frame before's, as gpu_layer.
   // Emulation thread, between frames. Null: none (merge on the CPU).
-  void* gpu_layer_buffer(u64 gen, u32* scale);
+  void* gpu_layer_buffer(u64 gen, u32* scale2);   // scale2: the frame's, half units
   void layer_job_wait(u64 job) override;   // any thread: until submit job `job` (GpuJob::posted) is done
   // The GPU raster takes stream frames (Gpu3D DS_GPU_GEOM=only): Vulkan.
   bool geom_ready() const;
@@ -415,8 +415,8 @@ public:
   // frame must not (stale VRAM readback is wrong emulation).
   FrameRef frame_ref(bool allow_lag = true) const;
   // Debug: a GPU frame's record at the raster's own scale (Raster3D::fine_for), once a line of `f` has been read.
-  const u32* gpu_fine(const FrameRef& f, u32* scale) const;
-  void sync_line(const FrameRef& f, s32 y);   // any thread; each call waits for one band at most (a GPU frame: resolves the record once)
+  const u32* gpu_fine(const FrameRef& f, u32* scale2) const;   // scale2 in half units
+  void sync_line(const FrameRef& f, s32 y, int why = 0);   // any thread; each call waits for one band at most (a GPU frame: resolves the record once)
   void sync_all();
   u64 last_band_sum_ns() const { return band_sum_ns_[0]; }   // serial raster cost of the last synced frame (sum over bands)
 private:
@@ -439,7 +439,7 @@ private:
   void gpu_dump(const Gpu3D& gx, const Polygon* const* polys, u32 npoly);
   std::unique_ptr<Raster3D> lean_;
   std::unique_ptr<Raster3D> lean_retired_;   // the Lean gpu_rebuild() replaced, kept one frame for readers of its record
-  u32 gpu_scale_ = 1, lean_scale_ = 1;   // set_gpu_scale; the scale lean_ was created for
+  u32 gpu_scale2_ = 2, lean_scale2_ = 2;   // set_gpu_scale2; the scale lean_ was created for (half units)
   bool lean_aa_ = false;   // the AA setting lean_ was created for (msaa() is what the device granted)
   void gpu_rebuild();
   // The GPU submit (command recording + queue call, ~0.9 ms) runs on its own

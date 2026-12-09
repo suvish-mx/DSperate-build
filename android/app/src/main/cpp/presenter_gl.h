@@ -32,7 +32,7 @@ struct ScreenRect { int x = 0, y = 0, w = 0, h = 0; bool shown = false; };
 // in and out whole, so no buffer is copied twice.
 struct HiresScreen {
   bool on = false;
-  uint32_t scale = 1;                 // texels a DS pixel in `buffer` (the frame's own scale)
+  uint32_t scale2 = 2;                // texels two DS pixels in `buffer` (the frame's own scale, half units)
   bool coords = false;                // `xy` holds where a captured pixel's 3D texel is (split3d XY)
   bool scrolled = false;              // some line has BG0's X offset (bits 20-28 of its `lines` word)
   std::vector<uint32_t> words, xy;    // 256x192 each
