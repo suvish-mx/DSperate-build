@@ -28,7 +28,7 @@ android {
         applicationId = "com.izzy2lost.ninds"
         minSdk = 28
         targetSdk = 37
-        versionCode = 7
+        versionCode = 8
         versionName = "1.0.5"
 
         ndk {
