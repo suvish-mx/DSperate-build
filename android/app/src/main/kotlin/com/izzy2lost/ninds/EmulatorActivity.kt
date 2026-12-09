@@ -956,6 +956,11 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
     }
 
     private fun showSlots(save: Boolean) {
+        // Upstream's rule: no save states while another player is in a local wireless session.
+        if (booted && settings.isLocalWireless && NativeLib.nativeLanLive()) {
+            Toast.makeText(this, R.string.lan_no_states, Toast.LENGTH_SHORT).show()
+            return
+        }
         val inflater = LayoutInflater.from(this)
         val content = inflater.inflate(R.layout.dialog_state_slots, null, false)
         val list = content.findViewById<LinearLayout>(R.id.slotList)

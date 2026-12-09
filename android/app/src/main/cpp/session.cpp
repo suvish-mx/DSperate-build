@@ -536,9 +536,14 @@ bool Session::flush_save() {
   return wrote;
 }
 
+namespace { constexpr const char* kNoStatesInSession = "Save states are off while another player is in the session"; }
+
 std::string Session::save_state(const std::string& path) {
   std::string result;
   post([&] {
+    // Not with someone in the session, as upstream: a state taken or loaded mid-conversation leaves the
+    // peers disagreeing about where the game is (and quitting would leave one resuming a dead link).
+    if (lan_live_.load(std::memory_order_relaxed)) { result = kNoStatesInSession; return; }
     ds::state::Writer w;
     std::string err;
     if (!nds_->save_state(w, err)) { result = "Could not save: " + err; return; }
@@ -554,6 +559,7 @@ std::string Session::save_state(const std::string& path) {
 std::string Session::load_state(const std::string& path) {
   std::string result;
   post([&] {
+    if (lan_live_.load(std::memory_order_relaxed)) { result = kNoStatesInSession; return; }
     std::vector<uint8_t> bytes = slurp(path);
     if (bytes.empty()) { result = "That slot is empty"; return; }
     ds::state::Reader r(bytes.data(), bytes.size());

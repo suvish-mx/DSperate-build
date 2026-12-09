@@ -171,8 +171,9 @@
     <string name="pref_lan_address">Host address</string>
     <string name="pref_lan_address_message">The IP address of the device hosting the session, e.g. 192.168.1.20. Only needed when discovery cannot see it.</string>
     <string name="lan_joined">Local wireless: %1$s</string>
-    <string name="lan_player_joined">Local wireless: a player joined. Fast forward is off and the menu no longer pauses.</string>
-    <string name="lan_player_left">Local wireless: the last player left. Single play again.</string>
+    <string name="lan_player_joined">Local wireless: a player joined. Save states and fast forward are off, and the menu no longer pauses.</string>
+    <string name="lan_player_left">Local wireless: the last player left. Save states are back.</string>
+    <string name="lan_no_states">Save states are off while another player is in the session</string>
     <string name="lan_none">Local wireless: no session found. Will look again when the game turns on its wireless.</string>
     <string name="pref_auto_save_state">Auto-save state on exit</string>
     <string name="pref_auto_save_state_summary">Long-press a game in the library to resume where you left off</string>
