@@ -138,6 +138,9 @@ public:
   double fps() const { return fps_.load(std::memory_order_relaxed); }
   // Local wireless: "" when no session, else who we are in it ("Hosting" / "Joined <name>").
   std::string lan_status();
+  // A local wireless session with someone in it: hosting alone is single play (LanMp::live), so fast
+  // forward and the pausing menu work until a guest joins.
+  bool lan_live() const { return lan_live_.load(std::memory_order_relaxed); }
 
   // RetroAchievements, for the UI thread. Fields are separated by \x1f.
   // Messages to show: kind (unlock/info/problem), title, detail, points, badge URL.
@@ -180,6 +183,7 @@ private:
   std::unique_ptr<ds::cheevos::Client> cheevos_;   // emulator thread, but for take_messages
   std::string lan_name_;
   std::string lan_status_;        // guarded by mu_
+  std::atomic<bool> lan_live_{false};   // emulator thread writes (after each LanMp::process)
 
   std::thread thread_;
   std::mutex mu_;

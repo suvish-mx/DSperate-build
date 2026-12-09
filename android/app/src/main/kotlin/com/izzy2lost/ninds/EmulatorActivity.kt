@@ -141,9 +141,23 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
         }
     }
 
+    private var lanLive = false
     private val fpsTicker = object : Runnable {
         override fun run() {
             if (booted) cheevoPopups?.poll()
+            // A host alone plays single; the first guest in makes it a session (the menu stops pausing), the last out ends it.
+            if (booted && settings.isLocalWireless) {
+                val live = NativeLib.nativeLanLive()
+                if (live != lanLive) {
+                    lanLive = live
+                    updatePause()
+                    val status = NativeLib.nativeLanStatus()
+                    // A guest's own join (a scan that found a host) is said by its status; the host hears of players.
+                    val text = if (status.startsWith("Joined")) getString(R.string.lan_joined, status)
+                        else getString(if (live) R.string.lan_player_joined else R.string.lan_player_left)
+                    Toast.makeText(this@EmulatorActivity, text, Toast.LENGTH_SHORT).show()
+                }
+            }
             if (booted && settings.showFps) {
                 binding.fpsText.text = getString(R.string.fps_format, NativeLib.nativeGetFps())
             }
@@ -279,6 +293,7 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
         if (settings.micMode == "phone" && !hasMicPermission()) askMic.launch(Manifest.permission.RECORD_AUDIO)
         if (settings.isLocalWireless) {
             val status = NativeLib.nativeLanStatus()
+            lanLive = NativeLib.nativeLanLive()
             Toast.makeText(this, if (status.isEmpty()) getString(R.string.lan_none) else getString(R.string.lan_joined, status), Toast.LENGTH_LONG).show()
         }
         // Without a touchscreen, say once how to touch the bottom screen.
@@ -534,7 +549,7 @@ class EmulatorActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManag
 
     private fun updatePause() {
         // In a local wireless session the peers keep time: the menu leaves the game running.
-        val inLanSession = booted && settings.isLocalWireless && NativeLib.nativeLanStatus().isNotEmpty()
+        val inLanSession = booted && settings.isLocalWireless && NativeLib.nativeLanLive()
         val paused = !booted || activityPaused || (dialogHolds > 0 && !inLanSession)
         controls.suspended = paused
         if (booted) NativeLib.nativeSetPaused(paused)

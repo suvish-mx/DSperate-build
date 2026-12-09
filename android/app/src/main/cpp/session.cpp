@@ -224,6 +224,7 @@ std::string Session::boot(const SessionConfig& cfg) {
     } else {
       LOGI("lan: %s, player %d", status.c_str(), lan_->my_id());
       nds.io.wifi.set_transport(lan_.get());
+      lan_live_.store(lan_->live(), std::memory_order_relaxed);
       lan_status_ = status;
     }
   }
@@ -355,6 +356,7 @@ void Session::stop() {
   if (slirp_) { nds_->io.set_net_driver(nullptr); slirp_->stop(); slirp_.reset(); }
   // A guest says goodbye rather than going silent.
   if (lan_) { lan_->end_session(); nds_->io.wifi.set_transport(nullptr); lan_.reset(); }
+  lan_live_.store(false, std::memory_order_relaxed);
   cheevos_.reset();   // unlocks still queued are lost only if the server is unreachable now
 }
 
@@ -565,6 +567,9 @@ std::string Session::load_state(const std::string& path) {
       nds_->reset();
       nds_->setup_direct_boot();
     }
+    // The state (or the reset) changed the radio behind the power switch; the transport hears of it only
+    // from the switch, so it is told again.
+    if (lan_) nds_->io.wifi.retell_transport();
     if (cheevos_) {
       const std::vector<uint8_t> progress = slurp(path + ".rap");
       if (progress.empty() || !cheevos_->deserialize_progress(progress.data(), progress.size())) cheevos_->reset();
@@ -585,6 +590,7 @@ void Session::reset() {
 #endif
     nds_->reset();
     if (dsi_ || !cfg_.firmware_boot || !nds_->can_boot_firmware()) nds_->setup_direct_boot();
+    if (lan_) nds_->io.wifi.retell_transport();   // the radio is off again
     if (cheevos_) cheevos_->reset();
     clock_reset_.store(true);
   }, true);
@@ -705,8 +711,8 @@ void Session::run_one_frame() {
   nds.gpu.set_screen_visible(1, (shown & 2) != 0);
 
   // Frameskip for frame i+1 is decided before frame i runs (its 3D is drawn during frame i).
-  // In a local wireless session the peers keep time: no fast forward.
-  const bool ff = ff_.load(std::memory_order_relaxed) && !lan_;
+  // In a local wireless session the peers keep time: no fast forward (a host alone plays single).
+  const bool ff = ff_.load(std::memory_order_relaxed) && !lan_live_.load(std::memory_order_relaxed);
   const int fs = frameskip_.load(std::memory_order_relaxed);
   bool skip_next = false;
   int pattern = 0;
@@ -726,7 +732,11 @@ void Session::run_one_frame() {
 
   if (slirp_) slirp_->process();
   if ((lan_ || guest_retry_armed_ || scanning_) && !ff) run_net_frame(nds);
-  else nds.run_frame();
+  else {
+    // A host alone fast-forwarding still beacons and answers a guest joining (then fast forward stops).
+    if (lan_) { lan_->process(); lan_live_.store(lan_->live(), std::memory_order_relaxed); }
+    nds.run_frame();
+  }
   if (cheevos_) cheevos_->frame();
   ++frame_index_;
 
@@ -793,6 +803,7 @@ void Session::run_one_frame() {
 #endif
       nds.reset();
       nds.setup_direct_boot();
+      if (lan_) nds.io.wifi.retell_transport();
       if (cheevos_) cheevos_->reset();
       clock_reset_.store(true);
     }
@@ -829,7 +840,7 @@ void Session::strum_frame(ds::input::Frame& f) {
 }
 
 void Session::run_net_frame(ds::NDS& nds) {
-  if (lan_) lan_->process();   // ENet and discovery, once per frame, on this thread
+  if (lan_) { lan_->process(); lan_live_.store(lan_->live(), std::memory_order_relaxed); }   // ENet and discovery, once per frame, on this thread
   // Edge-triggered: the game switching its radio on is when a guest looks again.
   const bool on_air = nds.io.wifi.tx_frames() > 0;
   if (on_air && !radio_was_on_ && guest_retry_armed_ && !scanning_) {
@@ -869,7 +880,10 @@ void Session::run_net_frame(ds::NDS& nds) {
   constexpr int slices = static_cast<int>(ds::CYCLES_PER_FRAME / slice) + 1;
   for (int k = 1; !nds.run_frame_slice(slice); ++k) {
     const Clock::time_point due = start + period * k / slices;
-    if (due - Clock::now() >= std::chrono::microseconds(500)) std::this_thread::sleep_until(due);
+    // The pause sleeps on the session's socket, so a host frame ends it, and there is none while a peer
+    // waits on this console's emulation (LanMp::idle_wait, Wifi::mp_peer_waiting), as upstream's frontends.
+    const double ms = std::chrono::duration<double, std::milli>(due - Clock::now()).count();
+    if (ms >= 0.5 && !nds.io.wifi.mp_peer_waiting() && !lan_->host_frame_queued()) lan_->idle_wait(ms);
   }
 }
 
@@ -885,9 +899,14 @@ void Session::run() {
   for (;;) {
     {
       std::unique_lock<std::mutex> lock(mu_);
-      // Paused, RetroAchievements still wants a tick a second (pings, retries).
-      while (!cv_.wait_for(lock, std::chrono::seconds(1), [&] { return quit_ || !paused_ || !jobs_.empty(); })) {
-        if (cheevos_) { lock.unlock(); cheevos_->idle(); lock.lock(); }
+      // Paused, RetroAchievements still wants a tick a second (pings, retries), and a local wireless
+      // host keeps its door open: it still beacons and answers a guest joining (the UI then unpauses).
+      Clock::time_point idle_mark = Clock::now();
+      while (!cv_.wait_for(lock, lan_ ? std::chrono::milliseconds(16) : std::chrono::milliseconds(1000), [&] { return quit_ || !paused_ || !jobs_.empty(); })) {
+        lock.unlock();
+        if (lan_) { lan_->process(); lan_live_.store(lan_->live(), std::memory_order_relaxed); }
+        if (cheevos_ && Clock::now() - idle_mark >= std::chrono::seconds(1)) { idle_mark = Clock::now(); cheevos_->idle(); }
+        lock.lock();
       }
       if (quit_) break;
     }
@@ -905,7 +924,7 @@ void Session::run() {
     frame_start_ = deadline;
     run_one_frame();
 
-    const bool ff = ff_.load(std::memory_order_relaxed) && !lan_;
+    const bool ff = ff_.load(std::memory_order_relaxed) && !lan_live_.load(std::memory_order_relaxed);
     const int speed = ff ? ff_speed_.load(std::memory_order_relaxed) : 1;
     const Clock::time_point now = Clock::now();
     if (speed > 0) {

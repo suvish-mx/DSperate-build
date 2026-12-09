@@ -57,6 +57,7 @@ object NativeLib {
 
     /** Local wireless: empty when not in a session, else who we are in it. */
     external fun nativeLanStatus(): String
+    external fun nativeLanLive(): Boolean   // in a session with someone in it (hosting alone is single play)
 
     external fun nativeStart()
     external fun nativeShutdown()

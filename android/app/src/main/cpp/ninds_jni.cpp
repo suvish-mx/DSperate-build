@@ -172,6 +172,11 @@ JNI_FN(jstring, nativeLanStatus)(JNIEnv* env, jobject) {
   return jstr(env, s ? s->lan_status() : std::string());
 }
 
+JNI_FN(jboolean, nativeLanLive)(JNIEnv*, jobject) {
+  auto* s = session();
+  return s && s->lan_live() ? JNI_TRUE : JNI_FALSE;
+}
+
 JNI_FN(void, nativeStart)(JNIEnv*, jobject) { if (auto* s = session()) s->start(); }
 
 JNI_FN(void, nativeShutdown)(JNIEnv*, jobject) {
