@@ -18,7 +18,9 @@ val hasReleaseKeystore =
 
 android {
     namespace = "com.izzy2lost.ninds"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
     buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.15729638"
 
@@ -26,8 +28,8 @@ android {
         applicationId = "com.izzy2lost.ninds"
         minSdk = 28
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.0.4"
+        versionCode = 7
+        versionName = "1.0.5"
 
         ndk {
             // arm64 first; armeabi-v7a runs the core's ARMv7 recompiler and NEON kernels on
