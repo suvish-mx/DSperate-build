@@ -119,6 +119,12 @@ class SecondDisplay(
             val view = SurfaceView(context)
             view.holder.addCallback(this)
             view.setOnTouchListener { _, e -> touch(e); true }
+            val best = display.supportedModes
+    .filter { it.physicalWidth == display.mode.physicalWidth && it.physicalHeight == display.mode.physicalHeight }
+    .minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+best?.let { mode ->
+    window?.attributes = window?.attributes?.apply { preferredDisplayModeId = mode.modeId }
+}
             setContentView(view)
             window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -140,6 +146,9 @@ class SecondDisplay(
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
             width = w
             height = h
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+    holder.surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
             callbacks.onSecondSurface(holder.surface)
             callbacks.onSecondDisplayChanged()
         }
