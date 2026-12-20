@@ -515,7 +515,7 @@ void Presenter::draw() {
     for (int sc = 0; sc < 2; ++sc) hi_on[sc] = hi_front_.s[sc].on && hi_layer_[sc];
   }
   // The second display first: the main one's swap waits for vsync.
-  for (int d : {SECOND, MAIN}) {
+  for (int d : {MAIN, SECOND}) {
     if (surface_[d] == EGL_NO_SURFACE) continue;
     if (!eglMakeCurrent(display_, surface_[d], surface_[d], context_)) continue;
     draw_display(d, rect[d], filter, xbrz, hi_on);
@@ -567,6 +567,16 @@ void Presenter::draw_display(int d, const ScreenRect* rect, int filter, bool xbr
     }
     glUniform2f(u_out_, static_cast<float>(r.w), static_cast<float>(r.h));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  }
+  if (d == SECOND) {
+    static auto set_presentation_time =
+        reinterpret_cast<PFNEGLPRESENTATIONTIMEANDROIDPROC>(
+            eglGetProcAddress("eglPresentationTimeANDROID"));
+    if (set_presentation_time) {
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        set_presentation_time(display_, surface_[d], static_cast<EGLnsecsANDROID>(now_ns));
+    }
   }
   if (!eglSwapBuffers(display_, surface_[d])) {
     const EGLint e = eglGetError();
