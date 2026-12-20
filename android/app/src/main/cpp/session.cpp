@@ -42,7 +42,7 @@ namespace ninds {
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr double DS_FPS = 59.8261;
+constexpr double DS_FPS = 60;
 constexpr int SRAM_QUIET_FRAMES = 60;   // write the battery save once the game has stopped writing for a second
 
 bool file_exists(const std::string& p) {
@@ -749,7 +749,7 @@ void Session::run_one_frame() {
   int16_t buf[1024 * 2];
   const bool sound = audio_on_.load(std::memory_order_relaxed);
   for (size_t n; (n = nds.spu.take(buf, 1024)) != 0;) if (sound) audio_.push(buf, n);
-  audio_.set_source_rate(nds.spu.output_rate_hz());
+  audio_.set_source_rate(nds.spu.output_rate_hz() * (DS_FPS / 59.8261));
 
   static Clock::time_point last_submit;
   const Clock::time_point now = Clock::now();
